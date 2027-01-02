@@ -55,6 +55,10 @@ describe('principal journal server frames (#9118)', () => {
     assert.equal(ServerPrincipalEventsPageSchema.safeParse({ type: 'principal_events_page', requestId: 'r', sessionId: 's', journalId: 'j', events: [{ seq: 1, ts: 1, eventType: 'message', data: {} }], headSeq: 1, cursor, more: false }).success, true)
   })
 
+  it('accepts audit_unavailable as a subscription end reason', () => {
+    assert.equal(ServerPrincipalGapFrameSchema.safeParse({ type: 'principal_gap', sessionId: 's', journalId: 'j', reason: 'audit_unavailable', ended: true }).success, true)
+  })
+
   it('rejects an unknown gap reason, a non-object event payload and an oversized page', () => {
     assert.equal(ServerPrincipalGapFrameSchema.safeParse({ type: 'principal_gap', sessionId: 's', journalId: 'j', reason: 'because', ended: false }).success, false)
     assert.equal(ServerPrincipalEventSchema.safeParse({ type: 'principal_event', sessionId: 's', journalId: 'j', journalSeq: 1, ts: 1, eventType: 'm', data: 'raw text' }).success, false)

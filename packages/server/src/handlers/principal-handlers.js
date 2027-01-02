@@ -19,6 +19,7 @@
 import { PRINCIPAL_ENVELOPES, isPrincipalClient, principalMaySee, principalPolicyOptsFromCtx, sendPrincipalRefusal } from '../principal-policy.js'
 import { collectPendingPermissions } from '../principal-pending-permissions.js'
 import { collectSessionsSnapshot } from '../principal-sessions-snapshot.js'
+import { principalAuditor } from '../principal-audit.js'
 
 export const PRINCIPAL_READ_DEFAULT_LIMIT = 50
 export const PRINCIPAL_READ_MAX_LIMIT = 200
@@ -63,6 +64,16 @@ function sessionIdList(value) {
   return out
 }
 
+/** Count admitted reads, including an empty snapshot, without recording request content. */
+export function admitRead(ws, client, msg, ctx, ids) {
+  const auditor = ctx.services?.principalAuditor ?? principalAuditor
+  if (!auditor.readBatch(client, ids)) {
+    sendPrincipalRefusal(ws, client, msg, ctx, 'audit_unavailable')
+    return false
+  }
+  return true
+}
+
 function handlePrincipalSubscribe(ws, client, msg, ctx) {
   if (!isPrincipalClient(client)) return refuseNonPrincipal(ws, msg, ctx)
   const ids = sessionIdList(msg?.sessionIds)
@@ -82,6 +93,7 @@ function handlePrincipalSubscribe(ws, client, msg, ctx) {
   }
   const subs = ctx.services?.principalSubscriptions
   if (!subs) return sendPrincipalRefusal(ws, client, msg, ctx, 'not_available')
+  if (!admitRead(ws, client, msg, ctx, ids)) return
   subs.subscribe({
     ws, client, requestId: msg.requestId,
     sessions: ids.map((sessionId) => ({ sessionId, cursor: cursors.get(sessionId) ?? null })),
@@ -110,10 +122,11 @@ function handlePrincipalEventsRead(ws, client, msg, ctx) {
   if (!allGranted(client, [msg.sessionId], ctx)) return sendPrincipalRefusal(ws, client, msg, ctx, 'scope')
   const journal = ctx.services?.principalJournal
   if (!journal) return sendPrincipalRefusal(ws, client, msg, ctx, 'not_available')
+  if (!admitRead(ws, client, msg, ctx, [msg.sessionId])) return
   const requested = Number.isSafeInteger(msg.limit) ? msg.limit : PRINCIPAL_READ_DEFAULT_LIMIT
   const limit = Math.min(Math.max(1, requested), PRINCIPAL_READ_MAX_LIMIT)
-  const resolved = journal.resolveCursor(msg.sessionId, msg.cursor ?? null)
-  const read = journal.readFrom(msg.sessionId, resolved.afterSeq, limit)
+  const resolved = journal.resolveCursor(msg.sessionId, msg.cursor ?? null, client.principal.principalId)
+  const read = journal.readFrom(msg.sessionId, resolved.afterSeq, limit, undefined, client.principal.principalId)
   // The first unavailable range after the cursor is the gap the cursor itself ran into; a
   // range met while reading on from there is the read's own.
   const gap = resolved.gap && read.gap
@@ -134,6 +147,13 @@ function handlePrincipalEventsRead(ws, client, msg, ctx) {
   })
 }
 
+/** Current-state text is restricted to timestamps strictly inside this observation window. */
+function snapshotSince(client, ctx) {
+  const store = ctx.services?.principalStore
+  if (!store) return undefined // standalone collector/handler fixtures have no credential store
+  return store.historyReaders().find(({ principal }) => principal.principalId === client.principal.principalId)?.since ?? Infinity
+}
+
 /**
  * `principal_pending_permissions`: a snapshot of what is waiting for a decision on the
  * principal's granted sessions, read from the canonical state of both permission pipelines
@@ -149,11 +169,13 @@ function handlePrincipalPendingPermissions(ws, client, msg, ctx) {
   if (!isPrincipalClient(client)) return refuseNonPrincipal(ws, msg, ctx)
   const ids = resolveSnapshotSessionIds(ws, client, msg, ctx)
   if (ids === null) return
+  if (!admitRead(ws, client, msg, ctx, ids)) return
   const snapshot = collectPendingPermissions({
     sessionIds: ids,
     sessionManager: ctx.sessions?.sessionManager ?? null,
     pendingPermissions: ctx.permissions?.pendingPermissions,
     permissionSessionMap: ctx.permissions?.permissionSessionMap,
+    since: snapshotSince(client, ctx),
   })
   ctx.transport.send(ws, {
     type: 'principal_pending_permissions_result',
@@ -239,10 +261,12 @@ function handlePrincipalSessionsSnapshot(ws, client, msg, ctx) {
   if (!isPrincipalClient(client)) return refuseNonPrincipal(ws, msg, ctx)
   const ids = resolveSnapshotSessionIds(ws, client, msg, ctx)
   if (ids === null) return
+  if (!admitRead(ws, client, msg, ctx, ids)) return
   const snapshot = collectSessionsSnapshot({
     sessionIds: ids,
     sessionManager: ctx.sessions?.sessionManager ?? null,
     evaluatorPending: evaluatorPendingFor(ctx),
+    since: snapshotSince(client, ctx),
   })
   ctx.transport.send(ws, {
     type: 'principal_sessions_snapshot_result',

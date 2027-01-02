@@ -545,7 +545,8 @@ function Get-AuthenticodeSignature {
       const run = (status) => spawnSync('pwsh', ['-NoProfile', '-NonInteractive', '-File', check], {
         cwd: join(sb.dir, 'packages', 'desktop'),
         encoding: 'utf8',
-        timeout: 10000,
+        // PowerShell can take well over ten seconds to start on a busy runner.
+        timeout: 60000,
         env: { PATH: process.env.PATH, HOME: sb.dir, FIXTURE_SIGNATURE: status },
       })
       const signed = run('Valid')

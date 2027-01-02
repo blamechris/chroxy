@@ -6,6 +6,8 @@
  * tests focus on the help output and the "not installed" path of the
  * status / start / stop subcommands.
  */
+import { mkdirSync, writeFileSync, readFileSync, existsSync } from 'node:fs'
+import { join } from 'node:path'
 import { describe, it, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { runCli, makeTempHome } from './__helpers/spawn-cli.js'
@@ -52,6 +54,35 @@ describe('chroxy service', () => {
     const r = await runCli(['service', 'uninstall'], { home })
     assert.equal(r.code, 1)
     assert.match(r.stderr, /not installed/)
+  })
+
+  it('stops an installed unpublished service through its manager', { skip: process.platform === 'win32' }, async () => {
+    const isolated = makeTempHome()
+    try {
+      const configDir = join(isolated.home, '.chroxy')
+      const bin = join(isolated.home, 'bin')
+      const calls = join(isolated.home, 'manager-call.json')
+      mkdirSync(configDir)
+      mkdirSync(bin)
+      writeFileSync(join(configDir, 'service.json'), JSON.stringify({ installed: true }))
+      const manager = process.platform === 'darwin' ? 'launchctl' : process.platform === 'win32' ? 'schtasks' : 'systemctl'
+      writeFileSync(join(bin, manager), `#!${process.execPath}
+import { writeFileSync } from 'node:fs'
+writeFileSync(process.env.TEST_MANAGER_CALLS, JSON.stringify(process.argv.slice(2)))
+`, { mode: 0o755 })
+      const r = await runCli(['service', 'stop'], {
+        home: isolated.home,
+        env: { PATH: `${bin}:${process.env.PATH}`, TEST_MANAGER_CALLS: calls },
+      })
+      assert.equal(r.code, 0, r.stderr)
+      assert.ok(/service stopped/.test(r.stdout))
+      const args = JSON.parse(readFileSync(calls, 'utf8'))
+      assert.ok(args.includes(process.platform === 'darwin' ? 'bootout' : process.platform === 'win32' ? '/End' : 'stop'))
+      assert.equal(existsSync(join(configDir, 'supervisor.pid')), false)
+      assert.equal(existsSync(join(configDir, 'connection.json')), false)
+    } finally {
+      isolated.cleanup()
+    }
   })
 
   // Skipped: actually installing a system service mutates ~/Library or

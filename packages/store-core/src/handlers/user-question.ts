@@ -497,6 +497,7 @@ export function handleUserInput(
     id: stableId || nextMessageId('user_input'),
     ...(attempt !== undefined ? { attempt } : {}),
     ...parsedMsg,
+    ...(msg.source === 'daemon' ? { source: 'daemon' as const } : {}),
   }
   return {
     sessionId: parsedSessionId,

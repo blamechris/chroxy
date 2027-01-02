@@ -109,6 +109,8 @@ function collectRateLimiters(server) {
   const out = []
   const candidates = [
     server?._rateLimiter,
+    server?._principalRateLimiter,
+    server?._principalConnectionLimiter,
     server?._permissionRateLimiter,
     server?._diagnosticsRateLimiter,
     // The HTTP-permission limiter lives inside the permission handler

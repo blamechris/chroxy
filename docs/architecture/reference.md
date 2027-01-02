@@ -49,6 +49,7 @@ For essential dev workflow, see [CLAUDE.md](/CLAUDE.md).
 | SessionContext | `src/session-context.js` | Session context data extraction (git branch, project, diff) |
 | SessionHandlers | `src/handlers/session-handlers.js` | WS message handlers for session lifecycle operations |
 | SessionManager | `src/session-manager.js` | Session lifecycle management |
+| WorktreeReclaimer | `src/worktree-reclaim.js` | Async lightweight list, single-id inspect receipts and reserved manual removal over `POST /api/worktrees/reclaim`; see [command and HTTP contract](../guides/worktree-reclaim.md) |
 | SessionStatePersistence | `src/session-state-persistence.js` | Session state file I/O |
 | SessionTimeoutManager | `src/session-timeout-manager.js` | Session idle timeout management |
 | Supervisor | `src/supervisor.js` | Tunnel owner + child auto-restart (named tunnel mode) |
@@ -223,6 +224,12 @@ Docker providers (`docker`, `docker-sdk`) require `--environments` flag. See [Co
 | `write_file` | Write content to a file within the project |
 
 ### Server → Client
+
+`evaluator_clarify` optionally carries the held input's `messageId` and admission
+`attempt`. The server echoes that input before broadcasting the question. Clients
+match the held input by identity when checking replayed answers, ignoring daemon
+turns and unsent inputs. In that check, missing identity or an evicted anchor keeps the
+question visible; an older server's later echo still clears it on other devices. The dashboard currently has no dismiss control; sending a new input clears it.
 
 | Type | Purpose |
 |------|---------|

@@ -1,6 +1,6 @@
 import { describe, it, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, readFileSync, existsSync, mkdirSync, writeFileSync, symlinkSync } from 'fs'
+import { mkdtempSync, rmSync, readFileSync, existsSync, mkdirSync, writeFileSync, symlinkSync, readdirSync } from 'fs'
 import { join } from 'path'
 import { tmpdir, homedir } from 'os'
 import { execFileSync } from 'child_process'
@@ -20,19 +20,27 @@ import {
   writeServiceWrapper,
   loadServiceState,
   saveServiceState,
-  installService,
+  installService as installServiceImpl,
   uninstallService,
-  startService,
+  startService as startServiceImpl,
   stopService,
   getServiceStatus,
   getFullServiceStatus,
+  hasServiceOptions,
   parseWrapperExecTarget,
+  parseWindowsWrapperExecTarget,
+  probeServiceRuntime,
   inspectInstalledService,
   assertReinstallAllowed,
   checkChroxyTree,
   assertChroxyTreeReady,
 } from '../src/service.js'
 import { statSync } from 'fs'
+import { satisfiesNodeRange } from '../src/node-runtime-range.js'
+
+const passingProbe = ({ exe }) => ({ ok: true, exe, code: 'ok', version: 'v22.13.0' })
+const installService = config => installServiceImpl({ _probe: passingProbe, _keeper: '/fixture/state-keeper.js', ...config })
+const startService = options => startServiceImpl({ _probe: passingProbe, _keeper: '/fixture/state-keeper.js', ...options })
 
 // #6651 — service.test.js also runs on the windows-latest CI job. These suites
 // assert POSIX/darwin/linux-specific behaviour (launchd/systemd paths, 0o700
@@ -490,7 +498,9 @@ describe('service', () => {
 
     it('start runs the scheduled task (schtasks /Run)', () => {
       const { calls, exec } = spy()
-      const r = startService({ _platform: 'win32', _exec: exec })
+      const wrapperPath = join(tmpDir, 'service-wrapper.cmd')
+      writeFileSync(wrapperPath, generateWindowsServiceWrapper({ nodePath: 'C:\\node.exe', chroxyBin: 'C:\\cli.js' }))
+      const r = startService({ _platform: 'win32', _exec: exec, _wrapperPath: wrapperPath })
       assert.equal(r.started, true)
       assert.deepEqual(calls, [{ cmd: 'schtasks', args: ['/Run', '/TN', 'Chroxy'] }])
     })
@@ -575,10 +585,304 @@ describe('service', () => {
       assert.ok(existsSync(nodePath), `Node path does not exist: ${nodePath}`)
     })
 
-    it('returned node is version 22', { skip: posixOnly }, () => {
+    it('returned node satisfies the supported range', { skip: posixOnly }, () => {
       const nodePath = resolveNode22Path()
       const version = execFileSync(nodePath, ['--version'], { encoding: 'utf-8' }).trim()
-      assert.ok(version.startsWith('v22'), `Expected v22.x, got ${version}`)
+      assert.ok(satisfiesNodeRange(version), `Unsupported node: ${version}`)
+    })
+  })
+
+  describe('runtime selection', () => {
+    it('tries Homebrew, the invoking node, numeric nvm 22 versions, newer lines, then PATH', () => {
+      const seen = []
+      const selected = resolveNode22Path({
+        _platform: 'darwin', _home: tmpDir, _execPath: '/running/node',
+        _exists: () => true,
+        _readdir: () => ['v22.9.0', 'v24.1.0', 'v22.13.0', 'v22.13.0-nightly', 'v23.4.0'],
+        _exec: () => '/path/node\n',
+        _probe: ({ exe }) => {
+          seen.push(exe)
+          return { ok: exe === '/path/node', code: 'unsupported-version' }
+        },
+      })
+      assert.equal(selected, '/path/node')
+      assert.deepEqual(seen, [
+        '/opt/homebrew/opt/node@22/bin/node', '/usr/local/opt/node@22/bin/node',
+        join(tmpDir, '.nvm/versions/node/v22.13.0/bin/node'),
+        join(tmpDir, '.nvm/versions/node/v22.9.0/bin/node'),
+        join(tmpDir, '.nvm/versions/node/v24.1.0/bin/node'),
+        join(tmpDir, '.nvm/versions/node/v23.4.0/bin/node'), '/running/node', '/path/node',
+      ])
+    })
+
+    it('checks every Windows where candidate and accepts the first passing probe', () => {
+      const seen = []
+      const result = resolveNode22Path({
+        _platform: 'win32', _execPath: 'C:\\old\\node.exe',
+        _exec: () => 'C:\\bad\\node.exe\r\nC:\\good path\\node.exe\r\n',
+        _probe: ({ exe }) => { seen.push(exe); return { ok: exe.includes('good'), code: 'lock-failed' } },
+      })
+      assert.equal(result, 'C:\\good path\\node.exe')
+      assert.deepEqual(seen, ['C:\\old\\node.exe', 'C:\\bad\\node.exe', result])
+    })
+
+    it('lists each refused candidate with its reason', () => {
+      assert.throws(() => resolveNode22Path({
+        _candidates: ['/old/node', '/broken/node'],
+        _probe: ({ exe }) => ({ ok: false, exe, code: exe.includes('old') ? 'unsupported-version' : 'lock-failed' }),
+      }), err => /old\/node: unsupported version/.test(err.message) && /broken\/node: lock failed/.test(err.message))
+    })
+  })
+
+  describe('runtime replacement guards', () => {
+    const refuse = ({ exe }) => ({ ok: false, exe, version: 'v22.12.0', code: 'unsupported-version' })
+
+    for (const plat of ['darwin', 'linux', 'win32']) {
+      for (const reinstall of [false, true]) {
+        it(`install runtime refusal leaves ${plat} ${reinstall ? 'reinstall' : 'fresh install'} untouched`, { skip: plat !== 'win32' ? posixOnly : false }, () => {
+          const stateDir = join(tmpDir, 'state')
+          const servicePath = join(tmpDir, 'service.def')
+          const wrapperPath = join(stateDir, plat === 'win32' ? 'service-wrapper.cmd' : 'service-wrapper.sh')
+          const calls = []
+          const config = {
+            nodePath: plat === 'win32' ? 'C:\\replacement\\node.exe' : '/replacement/node',
+            chroxyBin: plat === 'win32' ? 'C:\\replacement\\cli.js' : '/replacement/cli.js',
+            _platform: plat, _stateDir: stateDir, _servicePath: servicePath,
+            _wrapperPath: wrapperPath, _logDir: join(tmpDir, 'logs'),
+            _exec: (...args) => calls.push(args),
+          }
+          if (reinstall) {
+            mkdirSync(stateDir)
+            writeFileSync(servicePath, 'old service')
+            writeFileSync(wrapperPath, 'old wrapper')
+            saveServiceState({ platform: plat, wrapperPath, chroxyBin: '/old/cli.js' }, stateDir)
+          }
+          const before = readdirSync(tmpDir, { recursive: true }).sort().map(p => [p, statSync(join(tmpDir, p)).isFile() ? readFileSync(join(tmpDir, p), 'utf8') : null])
+          assert.throws(() => installService({ ...config, force: reinstall, _probe: refuse }), err => err.report?.code === 'unsupported-version')
+          assert.deepEqual(calls, [], 'no service manager command may run')
+          const after = readdirSync(tmpDir, { recursive: true }).sort().map(p => [p, statSync(join(tmpDir, p)).isFile() ? readFileSync(join(tmpDir, p), 'utf8') : null])
+          assert.deepEqual(after, before, 'refusal must not write any artifact')
+        })
+      }
+
+      it(`start runtime refusal preserves ${plat} wrapper and never stops or starts the service`, { skip: plat !== 'win32' ? posixOnly : false }, () => {
+        const stateDir = join(tmpDir, 'state')
+        mkdirSync(stateDir)
+        const servicePath = join(tmpDir, 'service.def')
+        const wrapperPath = join(stateDir, plat === 'win32' ? 'service-wrapper.cmd' : 'service-wrapper.sh')
+        const generator = plat === 'win32' ? generateWindowsServiceWrapper : generateServiceWrapper
+        const nodePath = plat === 'win32' ? 'C:\\wrapper\\node.exe' : '/wrapper/node'
+        const chroxyBin = plat === 'win32' ? 'C:\\wrapper\\cli.js' : '/wrapper/cli.js'
+        const wrapper = generator({ nodePath, chroxyBin, pathValue: '/usr/bin' })
+        writeFileSync(servicePath, plat === 'darwin' ? generateLaunchdPlist({ nodePath, chroxyBin, wrapperPath, cwd: tmpDir, logDir: tmpDir, pathValue: '/usr/bin' }) : generateSystemdUnit({ nodePath, chroxyBin, wrapperPath, cwd: tmpDir, logDir: tmpDir, pathValue: '/usr/bin' }))
+        writeFileSync(wrapperPath, wrapper)
+        saveServiceState({ platform: plat, servicePath, wrapperPath, nodePath: '/running/node', chroxyBin: '/running/cli.js' }, stateDir)
+        const calls = []
+        const probed = []
+        assert.throws(() => startService({
+          _platform: plat, _stateDir: stateDir, _exec: (...args) => calls.push(args),
+          _probe: options => { probed.push(options.exe); return refuse(options) },
+        }), err => err.report?.code === 'unsupported-version')
+        assert.deepEqual(probed, [nodePath], 'probe the wrapper rather than the state record')
+        assert.deepEqual(calls, [])
+        assert.equal(readFileSync(wrapperPath, 'utf8'), wrapper)
+      })
+    }
+
+    for (const plat of ['linux', 'win32']) {
+      const absoluteNode = plat === 'win32' ? 'C:\\runtime\\node.exe' : '/runtime/node'
+      const absoluteBin = plat === 'win32' ? 'C:\\tree\\cli.js' : '/tree/cli.js'
+      const relativePaths = plat === 'win32'
+        ? ['node.exe', '.\\node.exe', 'C:node.exe', '\\runtime\\node.exe', '\\\\?\\C:node.exe']
+        : ['node', './node', 'runtime/node']
+      for (const relative of relativePaths) {
+        for (const field of ['nodePath', 'chroxyBin']) {
+          const target = { nodePath: absoluteNode, chroxyBin: absoluteBin, [field]: relative }
+          for (const mode of ['install', 'start']) {
+            it(`${plat} ${mode} refuses relative ${field} ${relative} before effects`, () => {
+              const calls = []
+              const wrapperPath = join(tmpDir, 'wrapper')
+              const wrapper = (plat === 'win32' ? generateWindowsServiceWrapper : generateServiceWrapper)({ ...target, pathValue: '/usr/bin' })
+              if (mode === 'start') writeFileSync(wrapperPath, wrapper)
+              const config = {
+                ...target, _platform: plat, _stateDir: tmpDir, _wrapperPath: wrapperPath,
+                _servicePath: join(tmpDir, 'service.def'), _logDir: join(tmpDir, 'logs'),
+                _exec: () => calls.push('exec'), _probe: () => { calls.push('probe'); return passingProbe({ exe: relative }) },
+              }
+              assert.throws(() => (mode === 'start' ? startService : installService)(config),
+                err => mode === 'start' ? err.report?.code === 'wrapper-unparseable' : /paths must be absolute/.test(err.message))
+              assert.deepEqual(calls, [])
+              assert.deepEqual(readdirSync(tmpDir), mode === 'start' ? ['wrapper'] : [])
+              if (mode === 'start') assert.equal(readFileSync(wrapperPath, 'utf8'), wrapper)
+            })
+          }
+        }
+      }
+    }
+
+    for (const invalid of ['missing', 'unparseable']) {
+      it(`start refuses a ${invalid} wrapper without service commands`, () => {
+        const wrapperPath = join(tmpDir, 'wrapper.sh')
+        if (invalid === 'unparseable') writeFileSync(wrapperPath, 'exec "$NODE" cli.js start\n')
+        const calls = []
+        assert.throws(() => startService({
+          _platform: 'linux', _wrapperPath: wrapperPath, _exec: (...args) => calls.push(args),
+        }), err => err.report?.code === `wrapper-${invalid === 'missing' ? 'unreadable' : 'unparseable'}`)
+        assert.deepEqual(calls, [])
+      })
+    }
+
+    it('parses quoted POSIX paths and literal backslashes without shell expansion', () => {
+      const nodePath = "/odd o'brien/\\node"
+      const chroxyBin = '/tree with "quotes"/cli.js'
+      assert.deepEqual(parseWrapperExecTarget(generateServiceWrapper({ nodePath, chroxyBin, pathValue: '/usr/bin' })), { nodePath, chroxyBin })
+      // A hand-edited wrapper: extra lines and arguments after `start`.
+      assert.deepEqual(parseWrapperExecTarget([
+        '#!/bin/sh',
+        'TOKEN=$(/usr/bin/security find-generic-password -s chroxy -w 2>/dev/null)',
+        'if [ -n "$TOKEN" ]; then',
+        '  export API_TOKEN="$TOKEN"',
+        'fi',
+        'exec /opt/node/bin/node /srv/chroxy/cli.js start --no-supervisor',
+        '',
+      ].join('\n')), { nodePath: '/opt/node/bin/node', chroxyBin: '/srv/chroxy/cli.js' })
+      assert.deepEqual(parseWrapperExecTarget('exec "/node path/node" "/tree path/cli.js" start'), { nodePath: '/node path/node', chroxyBin: '/tree path/cli.js' })
+      for (const line of ['exec "$NODE" cli.js start', 'exec node cli.js start; reboot', "exec 'unclosed cli.js start", 'exec node cli.js start | sh']) {
+        assert.equal(parseWrapperExecTarget(line), null, line)
+      }
+    })
+
+    it('keeps quoted paths with spaces whole, and never takes a launcher for Node.js', () => {
+      const nodePath = "/Users/o'brien/Library/Application Support/fnm/node"
+      const chroxyBin = '/my tree/cli.js'
+      assert.deepEqual(parseWrapperExecTarget(generateServiceWrapper({ nodePath, chroxyBin, pathValue: '/usr/bin' })), { nodePath, chroxyBin })
+      const expected = { nodePath: '/n/node', chroxyBin: '/x/cli.js' }
+      for (const line of [
+        "exec '/n/node' --require '/a b/p.js' '/x/cli.js' start",
+        'exec /n/node --require "/a b/p.js" /x/cli.js start --no-supervisor',
+        'exec /n/node /x/cli.js start >> /log 2>&1',
+        '# a note ending in a backslash \\\nexec /n/node /x/cli.js start',
+      ]) assert.deepEqual(parseWrapperExecTarget(line), expected, line)
+      assert.deepEqual(parseWrapperExecTarget('exec /n/node /my\\ tree/cli.js start'), { nodePath: '/n/node', chroxyBin: '/my tree/cli.js' })
+      for (const launcher of ['/usr/bin/env node', '/usr/bin/caffeinate -i /n/node', '/usr/bin/nohup /n/node']) {
+        assert.equal(parseWrapperExecTarget(`exec ${launcher} /x/cli.js start`), null, launcher)
+      }
+      for (const line of [
+        "exec /n/node /x/cli.js 'start'",
+        'exec /n/node /x/cli.js "start" --no-supervisor',
+        "exec /n/node /x/cli.js start # it's the default",
+        'exec /n/node 2>&1 /x/cli.js start',
+        'exec /n/node >/dev/null 2>&1 /x/cli.js start',
+        'exec /n/node &>/log /x/cli.js start',
+        'exec /n/node >|/log 3<&0 /x/cli.js start',
+        "exec /n/node --title 'a;b|c&d' /x/cli.js start",
+        'exec /n/node --title "start" /x/cli.js start',
+        'exec /n/node --title start /x/cli.js start --name start',
+      ]) assert.deepEqual(parseWrapperExecTarget(line), expected, line)
+      for (const line of [
+        'exec "/n/node /x/cli.js start',
+        "exec /n/node '/x/cli.js start",
+        'exec /n/node --version && /other/cli.js start',
+        'exec /n/node --version || /other/cli.js start',
+        'exec /n/node --version | /other/cli.js start',
+        'exec /n/node --version ; /other/cli.js start',
+        'exec /n/node --version & /other/cli.js start',
+        'exec /n/node /x/a.js; /other/cli.js start',
+        'exec /n/node /x/a.js&& /other/cli.js start',
+      ]) assert.equal(parseWrapperExecTarget(line), null, line)
+    })
+
+    it('uses the last exec target after shell setup and continued lines', () => {
+      for (const settings of [
+        'if [ -f x ]; then . x; fi',
+        'for x in a; do echo "$x"; done',
+        'while read x; do echo "$x"; done < f',
+        'export A=1 NODE_OPTIONS="$(private-options)"',
+        '. /options',
+        'unset NODE_OPTIONS',
+      ]) {
+        const content = `${settings}\nexec /old/node /old/cli.js start\nexec /node --require /preload.cjs \\\n/tree/cli.js start\nexec >>log 2>&1`
+        assert.deepEqual(parseWrapperExecTarget(content), { nodePath: '/node', chroxyBin: '/tree/cli.js' })
+      }
+      assert.equal(parseWrapperExecTarget('exec /node /tree/cli.js start\nexec "$NODE" "$CLI" start'), null)
+    })
+
+    it('detects Node options only before the CLI, including service job text', () => {
+      for (const text of [
+        'export NODE_OPTIONS="private"',
+        'exec /opt/bin/node --max-old-space-size=4096 /tree/cli.js start',
+        '"C:\\n\\node.exe" --max-old-space-size=4096 "C:\\x\\cli.js" start',
+        '<string>/opt/bin/node</string>\n<string>--require</string>',
+        'program = /opt/bin/node\narguments = {\n /opt/bin/node\n --require\n /tree/cli.js\n start\n}',
+      ]) assert.equal(hasServiceOptions(text), true, text)
+      for (const text of [
+        'exec /opt/bin/node /tree/cli.js start --no-supervisor',
+        '<string>/opt/bin/node</string><string>/tree/cli.js</string><string>start</string><string>--no-supervisor</string>',
+        'program = /opt/bin/node\narguments = {\n /opt/bin/node\n /tree/cli.js\n start\n --no-supervisor\n}',
+      ]) assert.equal(hasServiceOptions(text), false, text)
+    })
+
+    for (const plat of ['darwin', 'linux', 'win32']) {
+      it(`probes only the ${plat} executable, warning without printing options`, { skip: plat !== 'win32' && process.platform === 'win32' }, () => {
+        const servicePath = join(tmpDir, 'service')
+        const wrapperPath = join(tmpDir, 'wrapper')
+        const nodePath = plat === 'win32' ? 'C:\\node.exe' : '/node'
+        const chroxyBin = plat === 'win32' ? 'C:\\tree\\cli.js' : '/tree/cli.js'
+        const config = { nodePath, chroxyBin, wrapperPath, pathValue: '/bin', cwd: tmpDir, logDir: tmpDir }
+        if (plat !== 'win32') writeFileSync(servicePath, (plat === 'darwin' ? generateLaunchdPlist : generateSystemdUnit)(config))
+        writeFileSync(wrapperPath, (plat === 'win32' ? 'set "NODE_OPTIONS=%PRIVATE%"\r\n' + generateWindowsServiceWrapper(config) : 'export NODE_OPTIONS="$(private-options)"\nexec /node --require /private-preload /tree/cli.js start'))
+        const seen = [], warnings = []
+        const report = probeServiceRuntime({ _platform: plat, _stateDir: tmpDir, _servicePath: servicePath, _wrapperPath: wrapperPath, _keeper: '/fixture/keeper', _warn: text => warnings.push(text), _probe: launch => { seen.push(launch); return { ok: true } } })
+        assert.equal(report.ok, true)
+        assert.deepEqual(seen, [{ exe: nodePath, keeper: '/fixture/keeper' }])
+        assert.deepEqual(warnings, ['Node.js options set in the service are not checked'])
+      })
+    }
+
+    it('does not refuse a known executable when optional job text cannot be read', () => {
+      const wrapperPath = join(tmpDir, 'wrapper')
+      writeFileSync(wrapperPath, 'exec /node /tree/cli.js start')
+      const report = probeServiceRuntime({ _platform: 'linux', _wrapperPath: wrapperPath, _servicePath: tmpDir, _keeper: '/fixture/keeper', _warn: () => {}, _probe: passingProbe })
+      assert.equal(report.ok, true)
+      assert.equal(report.exe, '/node')
+    })
+
+    it('parses Windows wrapper paths literally and refuses ambiguous batch syntax', () => {
+      const cases = [
+        ['C:\\Program Files\\nodejs\\node.exe', 'C:\\tree with spaces\\cli.js'],
+        ["C:\\o'brien\\node.exe", 'C:\\tree\\cli.js'],
+        ['\\\\server\\share\\node.exe', '\\\\server\\share\\cli.js'],
+        ['//server/share/node.exe', 'C:/tree/cli.js'],
+      ]
+      for (const [nodePath, chroxyBin] of cases) {
+        const wrapper = generateWindowsServiceWrapper({ nodePath, chroxyBin })
+        assert.deepEqual(parseWindowsWrapperExecTarget(wrapper), { nodePath, chroxyBin })
+        for (const option of ['--max-old-space-size=4096', '--require "C:\\my app\\preload.cjs"', '--require="C:\\my app\\preload.cjs"', '-r C:\\preload.cjs']) {
+          assert.deepEqual(parseWindowsWrapperExecTarget(wrapper.replace(`"${nodePath}" "${chroxyBin}"`, () => `"${nodePath}" ${option} "${chroxyBin}"`)), { nodePath, chroxyBin }, option)
+        }
+      }
+      for (const line of ['"node" "cli.js" start', '"%NODE%" "cli.js" start >> "out" 2>> "err"', '"node" "cli.js" start >> "out" 2>> "err" & shutdown', '"unclosed "cli.js" start >> "out" 2>> "err"']) {
+        assert.equal(parseWindowsWrapperExecTarget(line), null, line)
+      }
+    })
+
+    for (const plat of ['darwin', 'linux', 'win32']) {
+      it(`detects the default ${plat} wrapper without service.json`, () => {
+        const wrapperPath = join(tmpDir, plat === 'win32' ? 'service-wrapper.cmd' : 'service-wrapper.sh')
+        const generate = plat === 'win32' ? generateWindowsServiceWrapper : generateServiceWrapper
+        const chroxyBin = plat === 'win32' ? 'C:\\tree with spaces\\cli.js' : '/tree with spaces/cli.js'
+        writeFileSync(wrapperPath, generate({ nodePath: plat === 'win32' ? 'C:\\node.exe' : '/node', chroxyBin, pathValue: '/usr/bin' }))
+        const found = inspectInstalledService({ _platform: plat, _stateDir: tmpDir })
+        assert.equal(found.installed, true)
+        assert.equal(found.hasState, false)
+        assert.equal(found.wrapperPath, wrapperPath)
+        assert.equal(found.wrapperBin, chroxyBin)
+        assert.equal(found.drift, false)
+      })
+    }
+
+    it('reports wrapper failures through the shared service diagnostic helper', () => {
+      assert.equal(probeServiceRuntime({ _stateDir: tmpDir }).code, 'wrapper-unreadable')
     })
   })
 
@@ -1777,7 +2081,7 @@ describe('service', () => {
       const serviceDir = join(tmpDir, 'LaunchAgents')
       mkdirSync(serviceDir, { recursive: true })
       const servicePath = join(serviceDir, 'com.chroxy.server.plist')
-      writeFileSync(servicePath, '<plist/>')
+      writeFileSync(servicePath, generateLaunchdPlist({ wrapperPath: join(tmpDir, 'state', 'service-wrapper.sh'), nodePath: '/n/node', chroxyBin: '/c/cli.js', cwd: tmpDir, logDir: tmpDir, pathValue: '/usr/bin' }))
       const stateDir = join(tmpDir, 'state')
       saveServiceState({
         installedAt: new Date().toISOString(),
@@ -1786,6 +2090,8 @@ describe('service', () => {
         nodePath: '/n/node',
         chroxyBin: '/c/cli.js',
       }, stateDir)
+
+      writeFileSync(join(stateDir, 'service-wrapper.sh'), generateServiceWrapper({ nodePath: '/n/node', chroxyBin: '/c/cli.js', pathValue: '/usr/bin' }))
 
       const calls = []
       const exec = (cmd, args) => { calls.push([cmd, ...args]) }
@@ -1804,7 +2110,7 @@ describe('service', () => {
       const serviceDir = join(tmpDir, 'LaunchAgents')
       mkdirSync(serviceDir, { recursive: true })
       const servicePath = join(serviceDir, 'com.chroxy.server.plist')
-      writeFileSync(servicePath, '<plist/>')
+      writeFileSync(servicePath, generateLaunchdPlist({ wrapperPath: join(tmpDir, 'state', 'service-wrapper.sh'), nodePath: '/n/node', chroxyBin: '/c/cli.js', cwd: tmpDir, logDir: tmpDir, pathValue: '/usr/bin' }))
       const stateDir = join(tmpDir, 'state')
       saveServiceState({
         installedAt: new Date().toISOString(),
@@ -1813,6 +2119,8 @@ describe('service', () => {
         nodePath: '/n/node',
         chroxyBin: '/c/cli.js',
       }, stateDir)
+
+      writeFileSync(join(stateDir, 'service-wrapper.sh'), generateServiceWrapper({ nodePath: '/n/node', chroxyBin: '/c/cli.js', pathValue: '/usr/bin' }))
 
       let bootstrapped = false
       const exec = (cmd, args) => {
@@ -1828,7 +2136,7 @@ describe('service', () => {
       const serviceDir = join(tmpDir, 'LaunchAgents')
       mkdirSync(serviceDir, { recursive: true })
       const servicePath = join(serviceDir, 'com.chroxy.server.plist')
-      writeFileSync(servicePath, '<plist/>')
+      writeFileSync(servicePath, generateLaunchdPlist({ wrapperPath: join(tmpDir, 'state', 'service-wrapper.sh'), nodePath: '/n/node', chroxyBin: '/c/cli.js', cwd: tmpDir, logDir: tmpDir, pathValue: '/usr/bin' }))
       const stateDir = join(tmpDir, 'state')
       saveServiceState({
         installedAt: new Date().toISOString(),
@@ -1837,6 +2145,8 @@ describe('service', () => {
         nodePath: '/n/node',
         chroxyBin: '/c/cli.js',
       }, stateDir)
+
+      writeFileSync(join(stateDir, 'service-wrapper.sh'), generateServiceWrapper({ nodePath: '/n/node', chroxyBin: '/c/cli.js', pathValue: '/usr/bin' }))
 
       const exec = (cmd, args) => {
         if (args.includes('bootout')) return

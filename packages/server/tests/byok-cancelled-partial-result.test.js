@@ -322,8 +322,43 @@ describe('A: Task non-fatal warnings (#10267)', () => {
       assert.equal(warnings.length, 1)
       assert.equal(warnings[0].payload.parentToolUseId, 'task')
       assert.deepEqual(warnings[0].payload.payload, childEvents[0])
+      assert.ok(events.indexOf(warnings[0]) < events.indexOf(taskResults(events)[0]), 'warning arrives before the Task result')
     })
   })
+
+  for (const [label, inputs, expected] of [
+    ['an empty message uses the same fallback live and in the note', [
+      { message: '', messageId: 'child' },
+      { message: '   ' },
+      {},
+    ], ['subagent warning']],
+    ['codes cannot hide matching text and empty codes deduplicate by message', [
+      { code: 'LIMIT', message: 'Coded warning.' },
+      { message: 'LIMIT' },
+      { code: '', message: 'First.' },
+      { code: '', message: 'Second.' },
+      { message: 'First.' },
+    ], ['Coded warning.', 'LIMIT', 'First.', 'Second.']],
+  ]) {
+    it(`${label} (#10405)`, { timeout: 2000 }, async (t) => {
+      const parent = sessionFor(t)
+      const events = capture(parent)
+      configureTask(parent, (child) => {
+        child.once('stream_delta', () => {
+          for (const input of inputs) child.emit('error', Object.freeze({ fatal: false, ...input }))
+        })
+      })
+      parent._client = { messages: { stream: () => stream('completed') } }
+      const result = await executeTask(parent)
+      const live = events.filter((e) => e.name === 'agent_event' && e.payload.type === 'warning')
+      assert.deepEqual(live.map((e) => e.payload.payload.message), expected)
+      assert.deepEqual(live[0].payload.payload, { fatal: false, ...inputs[0], message: expected[0] })
+      const summary = [PARTIAL, ...expected.map((message) => `Note: ${message}`)].join('\n\n')
+      assert.equal(result.is_error, false)
+      assert.equal(result.content, summary)
+      assert.deepEqual(taskResults(events).map((e) => e.payload.result), [summary])
+    })
+  }
 
   it('records and forwards each warning code once per Task', { timeout: 2000 }, async (t) => {
     const parent = sessionFor(t)

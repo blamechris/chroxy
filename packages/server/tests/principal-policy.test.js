@@ -10,6 +10,7 @@ import { SCHEMA_BACKED_OUTBOUND_TYPES } from '../src/ws-outbound-schemas.js'
 import {
   BOUND_OUTGOING_SCHEMALESS_ALLOWED,
   BOUND_OUTGOING_SCHEMALESS_DENIED,
+  NOT_CLIENT_FRAMES,
 } from '../src/outgoing-policy.js'
 import { refuseBoundMessage } from '../src/bound-client-policy.js'
 import {
@@ -175,7 +176,7 @@ describe('principal behavioural check: no grant is refused at the handler, not m
   function callHandler(type, client, ctxOpts) {
     const { ctx, sent, calls } = plainCtx({ sessions: SESSIONS, ...ctxOpts })
     const { lines } = captureLogs(() => REAL_HANDLERS[type]({}, client, FIXTURES[type].msg, ctx))
-    return { sent, calls, reasonLines: lines.filter((l) => l.includes('refused message type')) }
+    return { sent, calls, reasonLines: lines.filter((l) => l.includes('"action":"request"')) }
   }
 
   it('has a fixture for every allowed type (so none can be skipped); the observe journal types are covered below', () => {
@@ -197,7 +198,7 @@ describe('principal behavioural check: no grant is refused at the handler, not m
         assert.equal(sent[0].code, 'scope_denied')
         assert.deepEqual(calls, [], 'no host-side effect')
         assert.equal(reasonLines.length, 1)
-        assert.ok(reasonLines[0].includes('(scope)'), reasonLines[0])
+        assert.ok(reasonLines[0].includes('"reason":"scope"'), reasonLines[0])
       })
 
       it(`${type}: a granted principal with no lease is refused by the handler (principalMaySee: lease_required)`, () => {
@@ -205,7 +206,7 @@ describe('principal behavioural check: no grant is refused at the handler, not m
         assert.equal(sent.length, 1)
         assert.equal(sent[0].code, 'scope_denied')
         assert.deepEqual(calls, [])
-        assert.ok(reasonLines[0].includes('(lease_required)'), reasonLines[0])
+        assert.ok(reasonLines[0].includes('"reason":"lease_required"'), reasonLines[0])
       })
 
       it(`${type}: even a granted, leased principal never reaches the host path in S2`, () => {
@@ -213,7 +214,7 @@ describe('principal behavioural check: no grant is refused at the handler, not m
         assert.equal(sent.length, 1)
         assert.equal(sent[0].code, 'scope_denied')
         assert.deepEqual(calls, [])
-        assert.ok(reasonLines[0].includes('(not_available)'), reasonLines[0])
+        assert.ok(reasonLines[0].includes('"reason":"not_available"'), reasonLines[0])
       })
 
       it(`${type}: the target is the explicit sessionId, never the active session`, () => {
@@ -226,7 +227,7 @@ describe('principal behavioural check: no grant is refused at the handler, not m
         const { lines } = captureLogs(() => REAL_HANDLERS[type]({}, client, msg, ctx))
         assert.equal(sent.length, 1)
         assert.deepEqual(calls, [])
-        assert.ok(lines.some((l) => l.includes('(scope)')), 'a missing sessionId is not granted')
+        assert.ok(lines.some((l) => l.includes('"reason":"scope"')), 'a missing sessionId is not granted')
       })
     } else {
       it(`${type}: refused by the handler for a principal, before the bound refusal, with no host effect`, () => {
@@ -235,7 +236,7 @@ describe('principal behavioural check: no grant is refused at the handler, not m
         assert.equal(sent[0].code, 'scope_denied')
         assert.equal('boundSessionId' in sent[0], false, 'must not be the bound refusal')
         assert.deepEqual(calls, [])
-        assert.ok(reasonLines[0].includes('(not_available)'), reasonLines[0])
+        assert.ok(reasonLines[0].includes('"reason":"not_available"'), reasonLines[0])
       })
     }
   }
@@ -357,16 +358,17 @@ describe('refusePrincipalMessage / dispatchPolicyFor', () => {
       run(principalClient(), { type: 'terminal_input', sessionId: 'sess-1', data: secret, requestId: secret })
       run(principalClient(), { type: 'input', sessionId: 'sess-1', data: secret, smuggled: secret })
     })
-    const mine = lines.filter((l) => l.includes('refused message type'))
+    const mine = lines.filter((l) => l.includes('"action":"request"'))
     assert.equal(mine.length, 2)
     assert.equal(lines.some((l) => l.includes(secret)), false, 'the payload must never reach a log line')
   })
 
   it('keeps a type containing a newline on one log line', () => {
     const { lines } = captureLogs(() => run(principalClient(), { type: 'revoke_token\n[INFO] [ws] forged line' }))
-    const mine = lines.filter((l) => l.includes('forged line'))
+    const mine = lines.filter((l) => l.includes('"requestType":"unknown"'))
     assert.equal(mine.length, 1)
     assert.equal(mine[0].includes('\n'), false)
+    assert.equal(lines.some((l) => l.includes('forged line')), false)
   })
 
   describe('tier', () => {
@@ -742,8 +744,8 @@ describe('frameForPrincipal and the outgoing roster', () => {
 // messages the agent-control and supervisor code sends, and provider plumbing. Listed here by
 // hand, independently of outgoing-policy.js, and checked against the emitted set both ways.
 const NOT_CLIENT_FRAMES_LOCAL = [
-  'auth', 'drain', 'drain_complete', 'input', 'interrupt', 'key_exchange', 'list_sessions',
-  'permission_response', 'ping', 'ready', 'shutdown', 'stdin', 'stdin_end', 'subscribe_sessions',
+  'auth', 'connection_info', 'drain', 'drain_complete', 'input', 'interrupt', 'key_exchange', 'list_sessions',
+  'permission_response', 'ping', 'ready', 'shutdown', 'startup_token_replacing', 'stdin', 'stdin_end', 'subscribe_sessions',
   // agent-control's client-to-server sessions and the provider-process plumbing:
   'create_session', 'resume', 'set_thinking_level', 'spawn',
 ]
@@ -763,6 +765,7 @@ describe('outgoing roster is exhaustive: every real server frame is classified e
   })
 
   it('the independent not-a-frame list is real: each name is emitted and none is a schema frame', () => {
+    assert.ok(NOT_CLIENT_FRAMES.includes('startup_token_replacing'))
     for (const t of NOT_CLIENT_FRAMES_LOCAL) {
       assert.ok(emitted.has(t), `${t} is no longer emitted: drop it from the list`)
       assert.equal(schemaTypes.has(t), false, `${t} is a schema-backed frame`)

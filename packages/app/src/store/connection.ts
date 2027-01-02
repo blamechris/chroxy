@@ -3137,7 +3137,7 @@ export const useConnectionStore = create<ConnectionState>(withNotifyBatching<Con
   },
 
   destroySession: (sessionId: string) => {
-    sendIfOpen({ type: 'destroy_session', sessionId });
+    sendIfOpen({ type: 'destroy_session', sessionId, requireCleanWorktree: true, keepIsolatedWorktree: true });
   },
 
   renameSession: (sessionId: string, name: string) => {

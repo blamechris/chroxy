@@ -14,7 +14,7 @@ import {
   type AlertButton,
 } from 'react-native';
 import { useShallow } from 'zustand/react/shallow';
-import { bumpRenderCount, formatCostOverview, isEarlierHistoryNote, isTurnOutcomeMarker } from '@chroxy/store-core';
+import { bumpRenderCount, createNeedsYouSelector, formatCostOverview, isEarlierHistoryNote, isTurnOutcomeMarker, subscribeReplayWindows } from '@chroxy/store-core';
 import { SESSION_NAME_MAX_LENGTH } from '@chroxy/protocol';
 import { useConnectionStore } from '../store/connection';
 import type { ConnectionState, SessionHealth, SessionState, SessionNotification } from '../store/types';
@@ -426,10 +426,18 @@ export function SessionOverview({ onClose, actions }: SessionOverviewProps) {
   const order = useMemo(() => mergeStableOrder(orderRef.current, keys, activeSessionId), [keys, activeSessionId]);
   orderRef.current = order;
 
-  // The order no longer moves a session that starts needing the user to the
-  // top, so the header says how many do; their cards carry the badge. A crashed
-  // session needs the user too (its card shows the crashed badge from the same rank).
-  const needsYou = keys.filter((k) => k.rank <= STATUS_PRIORITY.crashed).length;
+  // Keep navigation separate from the stable card order and notification previews.
+  const [selectNeedsYou] = useState(createNeedsYouSelector);
+  const [tick, refresh] = React.useReducer(n => n + 1, 0);
+  useEffect(() => subscribeReplayWindows(refresh), []);
+  const { rows, nextChangeAt } = useConnectionStore(s => selectNeedsYou(s));
+  useEffect(() => {
+    if (nextChangeAt === null) return;
+    const delay = Math.min(2 ** 31 - 1, Math.max(0, nextChangeAt - Date.now()));
+    const timer = setTimeout(refresh, delay);
+    return () => clearTimeout(timer);
+  }, [nextChangeAt, tick]);
+  const needsYou = rows.length;
 
   // Tell VoiceOver when the count grows (not on mount, not when it falls).
   const prevNeedsYouRef = useRef(needsYou);
@@ -516,6 +524,26 @@ export function SessionOverview({ onClose, actions }: SessionOverviewProps) {
         showsVerticalScrollIndicator={false}
         keyboardShouldPersistTaps="handled"
       >
+        {/* Keep a single row even as requests arrive or expire, so the cards
+            below it stay under the user's finger. */}
+        <View style={styles.attentionRow}>
+          <Text accessibilityRole="header" style={styles.attentionTitle}>Needs you</Text>
+          <ScrollView horizontal keyboardShouldPersistTaps="handled" contentContainerStyle={styles.shortcuts}>
+            {rows.length === 0 && <Text style={styles.timeText}>None listed</Text>}
+            {rows.map(({ sessionId, name, reason }) => (
+              <TouchableOpacity
+                key={sessionId}
+                accessibilityRole="button"
+                accessibilityLabel={`Open ${name}, ${reason}`}
+                accessibilityState={{ selected: sessionId === activeSessionId }}
+                style={styles.shortcut}
+                onPress={() => handleSelect(sessionId)}
+              >
+                <Text style={styles.shortcutLabel} numberOfLines={1}>{name} · {reason}</Text>
+              </TouchableOpacity>
+            ))}
+          </ScrollView>
+        </View>
         {order.map((sessionId) => (
           <SessionCard
             key={sessionId}
@@ -622,6 +650,14 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: '600',
   },
+  attentionRow: { flexDirection: 'row', alignItems: 'center', minHeight: 44, gap: 8 },
+  attentionTitle: { fontSize: 14, fontWeight: '600', color: COLORS.textPrimary },
+  shortcuts: { alignItems: 'center', gap: 8 },
+  shortcut: {
+    minHeight: 44, justifyContent: 'center', paddingHorizontal: 12, borderRadius: 10,
+    backgroundColor: COLORS.accentOrangeSubtle,
+  },
+  shortcutLabel: { fontSize: 14, color: COLORS.textPrimary },
   scrollArea: {
     flex: 1,
   },

@@ -649,6 +649,11 @@ export const AUDITED_SINKS = [
   // ── supervisor.js ──
   {
     file: 'supervisor.js',
+    match: "execFileWithGitConfigSync('git', args, { encoding: 'utf-8', timeout: 5000, cwd: repoRoot, stdio: ['ignore', 'pipe', 'pipe'] })",
+    reason: 'Private callback passed only to checkRollbackTarget. That module builds ls-tree and show argv for a fixed tracked path; source SHAs come from rev-parse HEAD and the target SHA is resolved as a commit before the callback is used.',
+  },
+  {
+    file: 'supervisor.js',
     // #8112: whole-expression equality — the template's own backticks are
     // part of the matched text now.
     match: '`${tag}^{commit}`',
@@ -724,6 +729,16 @@ export const AUDITED_SINKS = [
   },
   // Shared git config runners and lifecycle operations.
   {
+    file: 'worktree-reclaim.js',
+    match: "execFile(command, args, COMMAND_OPTIONS, (err, stdout, stderr) => { if (err) reject(Object.assign(err, { stdout, stderr })) else resolve(stdout) })",
+    reason: 'Private runner called only with literal du/lsof commands and flags plus an absolute server-resolved folder or ignored-entry path; no client path or shell string reaches it.',
+  },
+  {
+    file: 'worktree-reclaim.js',
+    match: "execFileWithGitConfig(GIT, ['-C', cwd, ...args], options, beforeSpawn)",
+    reason: 'Private hardened Git runner: cwd is an absolute verified repository or server-resolved worktree path; args are fixed operations, absolute verified removal paths, or validated hexadecimal HEAD reflog ids. Requests supply only a hex id and a server-issued receipt, never argv or a path.',
+  },
+  {
     file: "git-hardening.js",
     match: "execFileSync(getGitBinary(), CONFIG_ARGS, options)",
     reason: "CONFIG_ARGS is a fixed array containing only config --list --null --show-scope --includes; cwd is an exec option, never an argv element.",
@@ -772,11 +787,6 @@ export const AUDITED_SINKS = [
     file: "session-manager.js",
     match: "execFileSync(GIT, [...this._lifecycleGitArgs(repoDir), '-C', repoDir, 'worktree', 'list', '--porcelain', '-z'], { stdio: ['pipe', 'pipe', 'pipe'], encoding: 'utf-8', })",
     reason: "Lifecycle config supplies only validated -c pairs; the only remaining variable is repoDir consumed by -C, followed by literal worktree-list options.",
-  },
-  {
-    file: "session-manager.js",
-    match: "execFileSync(GIT, args, { stdio: ['pipe', 'pipe', 'pipe'], encoding: 'utf-8', })",
-    reason: "The removal args contain validated -c pairs, -C repoDir worktree remove, optional --force, and a deterministic absolute worktreePath accepted at creation or exact-matched on restore. repoDir is consumed by -C.",
   },
   {
     file: "utils/git-repo.js",

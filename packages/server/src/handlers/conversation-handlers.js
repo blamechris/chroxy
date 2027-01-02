@@ -397,6 +397,7 @@ async function handleResumeConversation(ws, client, msg, ctx) {
       ...(target.provider === 'codex' ? { takeoverThreadId: conversationId } : { resumeSessionId: conversationId }),
       cwd: resumeCwd || undefined,
       name,
+      nameOrigin: typeof msg.name === 'string' && msg.name.trim() ? 'declared' : 'prompt',
       provider: target.provider,
       ...(permissionMode != null ? { permissionMode, restorePermissionMode: true } : {}),
       ...(!allowsAutoAtAdmission(client, ctx.services.config) ? { allowAuto: false } : {}),

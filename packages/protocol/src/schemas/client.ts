@@ -925,6 +925,9 @@ export const DestroySessionSchema = z.object({
   sessionId: z.string().max(256),
   requestId: z.string().min(1).max(128).optional(),
   requireCleanWorktree: z.literal(true).optional(),
+  // UI close can leave an isolated worktree in place. Keep requireCleanWorktree
+  // on the request too, so older servers still guard against losing work.
+  keepIsolatedWorktree: z.literal(true).optional(),
   // #5710 — force escape hatch: bypass the #5695 "is running" guard to delete a
   // wedged session whose `isRunning` is stuck true (a crashed provider that never
   // emits turn-end, or a leaked background-shell tracker entry). The client gates

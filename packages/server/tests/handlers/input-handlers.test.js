@@ -24,7 +24,8 @@ function makeCtx(sessions = new Map(), overrides = {}) {
   return nsCtx({
     send: createSpy((ws, msg) => { sent.push(msg) }),
     broadcast: createSpy((msg) => { broadcasts.push(msg) }),
-    broadcastToSession: createSpy(),
+    // The user_input echo is session-scoped (#10392); it lands in `_broadcasts` too.
+    broadcastToSession: createSpy((sid, msg) => { if (msg.type === 'user_input') broadcasts.push(msg) }),
     updatePrimary,
     getPrimary: (sid) => primaryClients.get(sid),
     isPrimary: (sid, cid) => primaryClients.get(sid) === cid,
@@ -132,7 +133,8 @@ function makeAutoEvalCtx({ promptEvaluator = false, evaluator } = {}) {
   const broadcastToSessionCalls = []
   const ctx = makeCtx(sessions, {
     broadcastToSession: createSpy((sid, msg, filter) => {
-      broadcastToSessionCalls.push({ sid, msg, filter })
+      if (msg.type === 'user_input') ctx._broadcasts.push(msg)
+      else broadcastToSessionCalls.push({ sid, msg, filter })
     }),
     evaluateDraft: evaluator,
   })
@@ -1828,6 +1830,13 @@ describe('input-handlers', () => {
       assert.equal(clarifies.length, 1)
       const ev = clarifies[0]
       assert.equal(ev.msg.sessionId, 's1')
+      const echo = ctx._broadcasts.find(msg => msg.type === 'user_input')
+      assert.ok(typeof ev.msg.messageId === 'string' && ev.msg.messageId.length > 0)
+      assert.ok(Number.isSafeInteger(ev.msg.attempt) && ev.msg.attempt > 0)
+      assert.equal(ev.msg.messageId, echo.messageId)
+      assert.equal(ev.msg.attempt, echo.attempt)
+      assert.equal(ev.msg.messageId, ctx.sessions.sessionManager.recordUserInput.lastCall[2])
+      assert.equal(ev.msg.attempt, ctx.sessions.sessionManager.recordUserInput.lastCall[3].attempt)
       assert.equal(ev.msg.originalDraft, 'remove it from the function')
       assert.equal(ev.msg.clarification, 'Which file are you referring to?')
       assert.equal(ev.msg.reasoning, 'Ambiguous "it".')

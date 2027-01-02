@@ -37,11 +37,12 @@
 
 import { realpathSync } from 'node:fs'
 import { sep } from 'node:path'
-import { createLogger, loggableValue } from './logger.js'
+import { configPath } from './config-dir.js'
+import { checkedWorktreeOrigin } from './principal-worktree-origin.js'
+import { principalAuditor } from './principal-audit.js'
 import { refuseBoundMessage } from './bound-client-policy.js'
 import { redactBounded } from './redaction.js'
-
-const log = createLogger('principal-policy')
+import { principalSessionName, projectPrincipalSessionNames, NEUTRAL_SESSION_NAME } from './principal-session-name.js'
 
 // -- Tiers ------------------------------------------------------------------
 
@@ -389,10 +390,15 @@ export function dispatchPolicyFor(client) {
 /** The one refusal text. It carries no detail beyond the code. */
 export const PRINCIPAL_REFUSAL_MESSAGE = 'Not permitted for this credential'
 
-/** The one refusal code. */
+/** The default policy-refusal code; audit admission has its own code. */
 export const PRINCIPAL_REFUSAL_CODE = 'scope_denied'
 
 const MAX_ECHOED_LENGTH = 128
+
+/** Render only protocol-owned type names in agent activity and transport logs. */
+export function principalMessageType(type) {
+  return typeof type === 'string' && (Object.hasOwn(PRINCIPAL_ALLOWED_MESSAGE_TYPES, type) || Object.hasOwn(PRINCIPAL_DENIED_MESSAGE_TYPES, type) || PRINCIPAL_TRANSPORT_EXEMPT.includes(type) || type === 'encrypted') ? type : 'unknown'
+}
 
 /**
  * Send the one refusal reply. The reply names no session (the sentinel binding
@@ -400,21 +406,23 @@ const MAX_ECHOED_LENGTH = 128
  * `requestId` only when they are strings of at most MAX_ECHOED_LENGTH characters;
  * anything else is dropped, not truncated. Nothing from the payload is logged:
  * `reason` is one of this module's own fixed words and the type is rendered
- * through `loggableValue`.
+ * through the bounded principal auditor.
  *
  * @param {object} ws
  * @param {object} client
  * @param {object} msg
  * @param {object} ctx
- * @param {string} reason  an internal reason word, logged but never sent
+ * @param {string} reason  an internal reason word; audit_unavailable is also the reply code
  */
 export function sendPrincipalRefusal(ws, client, msg, ctx, reason) {
   const type = msg?.type
-  log.info(`Principal client ${client?.id} refused message type ${loggableValue(type)} (${reason})`)
+  const requestType = principalMessageType(type)
+  const auditor = ctx.services?.principalAuditor ?? principalAuditor
+  auditor.rejected(client?.principal, { action: 'request', requestType }, reason)
   ctx.transport.send(ws, {
     type: 'session_error',
-    code: PRINCIPAL_REFUSAL_CODE,
-    message: PRINCIPAL_REFUSAL_MESSAGE,
+    code: reason === 'audit_unavailable' ? 'audit_unavailable' : PRINCIPAL_REFUSAL_CODE,
+    message: reason === 'audit_unavailable' ? 'Activity record unavailable' : PRINCIPAL_REFUSAL_MESSAGE,
     ...(typeof type === 'string' && type.length <= MAX_ECHOED_LENGTH ? { requestType: type } : {}),
     ...(typeof msg?.requestId === 'string' && msg.requestId.length <= MAX_ECHOED_LENGTH ? { requestId: msg.requestId } : {}),
   })
@@ -477,15 +485,28 @@ export function refusePrincipalMessage(ws, client, msg, ctx) {
  * @typedef {object} PrincipalPolicyOpts
  * @property {(sessionId: string) => string|null|undefined} [sessionCwd]
  *   resolves a session's cwd (the grant may be a cwd root)
+ * @property {(sessionId: string) => string|null|undefined} [sessionOrigin]
+ *   recorded project folder of a Chroxy-managed worktree, checked against its current Git link
+ * @property {(sessionId: string) => string[]} [sessionDirectories] Pass-local resolved folders.
  * @property {(sessionId: string) => boolean} [sessionExists]
  *   when given, a session that does not exist is never granted
+ * @property {(sessionId: string) => string|null} [sessionName] Current principal-visible name.
  * @property {(client: object, sessionId: string) => ({ kind: string }|null|undefined)} [leaseFor]
  *   the lease this principal holds on a session; defaults to none (S8 supplies it)
- * @property {(path: string) => string} [realpath]  defaults to fs.realpathSync
+ * @property {(path: string) => string} [realpath]  defaults to fs.realpathSync.native
  */
 
 function underRoot(root, dir) {
   return dir === root || dir.startsWith(root.endsWith(sep) ? root : root + sep)
+}
+
+function resolveSessionDirectories(sessionId, opts, realpath) {
+  const directories = []
+  for (const path of [opts.sessionCwd?.(sessionId), opts.sessionOrigin?.(sessionId)]) {
+    if (typeof path !== 'string' || path.length === 0) continue
+    try { directories.push(realpath(path)) } catch { /* missing folders do not match */ }
+  }
+  return directories
 }
 
 function grantCovers(constraints, sessionId, opts) {
@@ -494,19 +515,14 @@ function grantCovers(constraints, sessionId, opts) {
   if (Array.isArray(ids) && ids.includes(sessionId)) return true
   const roots = constraints.cwdRoots
   if (!Array.isArray(roots) || roots.length === 0) return false
-  const cwd = typeof opts.sessionCwd === 'function' ? opts.sessionCwd(sessionId) : null
-  if (typeof cwd !== 'string' || cwd.length === 0) return false
-  const realpath = opts.realpath ?? realpathSync
-  let realCwd
-  try {
-    realCwd = realpath(cwd)
-  } catch {
-    return false
-  }
+  const realpath = opts.realpath ?? realpathSync.native
+  const directories = opts.sessionDirectories ? opts.sessionDirectories(sessionId) : resolveSessionDirectories(sessionId, opts, realpath)
+  if (directories.length === 0) return false
   return roots.some((root) => {
     if (typeof root !== 'string' || root.length === 0) return false
     try {
-      return underRoot(realpath(root), realCwd)
+      const resolvedRoot = realpath(root)
+      return directories.some((dir) => underRoot(resolvedRoot, dir))
     } catch {
       return false
     }
@@ -517,8 +533,8 @@ function grantCovers(constraints, sessionId, opts) {
  * May this principal act on `sessionId` with authority `need`?
  *
  *   1. grant: the session id is in `constraints.sessionIds`, or the session's cwd
- *      is under one of `constraints.cwdRoots` (either grants it). Nothing granted
- *      is nothing allowed.
+ *      or recorded worktree origin is under one of `constraints.cwdRoots`
+ *      (either grants it). Nothing granted is nothing allowed.
  *   2. tier: observe < steer < drive < answer.
  *   3. lease: a mutation (steer and above) needs a lease from `opts.leaseFor`,
  *      which defaults to none, so no lease is `lease_required`. A steer need is
@@ -565,14 +581,38 @@ export function principalPolicyOptsFromCtx(ctx) {
   const manager = ctx?.sessions?.sessionManager
   const entryFor = (id) => (typeof manager?.getSession === 'function' ? manager.getSession(id) : null)
   const leases = ctx?.services?.principalLeases
-  return {
+  // These maps belong only to this synchronous evaluation, never to a session.
+  const resolved = new Map()
+  const origins = new Map()
+  const directories = new Map()
+  const realpath = (path) => {
+    if (!resolved.has(path)) {
+      try { resolved.set(path, realpathSync.native(path)) } catch { resolved.set(path, null) }
+    }
+    const value = resolved.get(path)
+    if (value === null) throw new Error('Folder is unavailable')
+    return value
+  }
+  const opts = {
+    realpath,
     sessionCwd: (id) => {
       const entry = entryFor(id)
       return entry?.cwd ?? entry?.session?.cwd ?? null
     },
+    sessionOrigin: (id) => {
+      if (!origins.has(id)) origins.set(id, checkedWorktreeOrigin(entryFor(id), id,
+        manager?._worktreeBase || configPath('worktrees'), realpath))
+      return origins.get(id)
+    },
     sessionExists: (id) => entryFor(id) != null,
+    sessionName: (id) => principalSessionName(entryFor(id)),
     leaseFor: typeof leases?.leaseFor === 'function' ? (c, id) => leases.leaseFor(c, id) : undefined,
   }
+  opts.sessionDirectories = (id) => {
+    if (!directories.has(id)) directories.set(id, resolveSessionDirectories(id, opts, realpath))
+    return directories.get(id)
+  }
+  return opts
 }
 
 /**
@@ -683,9 +723,9 @@ export const PRINCIPAL_SESSION_ROW_FIELDS = Object.freeze([
 export const PRINCIPAL_SESSION_STATUS_FIELDS = Object.freeze(['isBusy', 'busyReason', 'starting'])
 /** @type {readonly string[]} */
 export const PRINCIPAL_SESSION_MODEL_FIELDS = Object.freeze(['requested', 'observed'])
-/** The fields of a row's `declaredStatus` (the daemon's own `DeclaredStatusSchema`, field for field). */
+/** Declared fields with one update timestamp. Inherited decision text has no independent timestamp. */
 export const PRINCIPAL_DECLARED_STATUS_FIELDS = Object.freeze({
-  state: 'string', summary: 'string', next: 'string', blockedOn: 'string', etaMinutes: 'number', decision: 'string', updatedAt: 'number', source: 'string',
+  state: 'string', summary: 'string', next: 'string', blockedOn: 'string', etaMinutes: 'number', updatedAt: 'number', source: 'string',
 })
 /**
  * The detail a blocker carries, per code, and the kind of value each field must hold. A code
@@ -1018,8 +1058,11 @@ export function frameForPrincipal(client, message, opts = {}) {
     }
     const rebuilt = {}
     for (const field of PRINCIPAL_OUTGOING_ALLOWED[type]) {
-      if (field === 'sessions') { if (rows !== undefined) rebuilt.sessions = rows.map(rebuildSessionRow) }
-      else if (Object.hasOwn(message, field)) rebuilt[field] = cloneField(message[field])
+      if (field === 'sessions') {
+        if (rows !== undefined) rebuilt.sessions = rows.map((row) => ({
+          ...rebuildSessionRow(row), name: opts.sessionName?.(row.sessionId) ?? NEUTRAL_SESSION_NAME,
+        }))
+      } else if (Object.hasOwn(message, field)) rebuilt[field] = cloneField(message[field])
     }
     return withoutBindingValue(client, rebuilt)
   }
@@ -1052,6 +1095,13 @@ export function frameForPrincipal(client, message, opts = {}) {
     // A nested value is copied, never shared: the delivered frame holds nothing the
     // journal (or any other owner) can still change or that could be changed through it.
     if (Object.hasOwn(message, field)) frame[field] = cloneField(message[field])
+  }
+  if (type === 'principal_event' || type === 'principal_events_page') {
+    const name = opts.sessionName?.(message.sessionId) ?? NEUTRAL_SESSION_NAME
+    if (type === 'principal_event') frame.data = projectPrincipalSessionNames(frame.data, name)
+    else if (Array.isArray(frame.events)) {
+      frame.events = frame.events.map((event) => ({ ...event, data: projectPrincipalSessionNames(event.data, name) }))
+    }
   }
   return withoutBindingValue(client, frame)
 }

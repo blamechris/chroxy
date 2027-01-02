@@ -1013,6 +1013,7 @@ describe('App', () => {
         close()
         if (isBusy) {
           expect(window.confirm).toHaveBeenCalledTimes(1)
+          expect(window.confirm).toHaveBeenCalledWith(expect.stringMatching(/interrupt the current turn.*back up any uncommitted work/i))
           vi.mocked(window.confirm).mockReturnValueOnce(true)
         } else {
           expect(screen.getByTestId('confirm-dialog-message')).toHaveTextContent('Two')
@@ -1034,6 +1035,25 @@ describe('App', () => {
     })
 
     describe('#5206 session-close confirmation', () => {
+      it.each([
+        { name: 'Local chat', question: 'Close "Local chat"?' },
+        { name: '', question: 'Close this session?' },
+      ])('explains the shared effect of closing Ollama session "$name" (#10406)', ({ name, question }) => {
+        const destroySession = vi.fn()
+        const sessions = twoSessions.map(s => s.sessionId === 's2'
+          ? { ...s, name, provider: 'ollama', hasTerminal: false }
+          : s)
+        stateOverrides = { connectionPhase: 'connected', sessions, activeSessionId: 's1', destroySession, confirmSessionClose: true }
+        render(<App />)
+        fireEvent.click(within(screen.getByTestId('session-tab-s2')).getByTestId('tab-close'))
+        expect(screen.getByTestId('confirm-dialog-message').textContent).toBe(
+          `${question} This will end the session on all connected devices.`,
+        )
+        fireEvent.click(screen.getByTestId('confirm-dialog-cancel'))
+        expect(screen.queryByTestId('confirm-dialog')).toBeNull()
+        expect(destroySession).not.toHaveBeenCalled()
+      })
+
       it('clicking a tab × opens the confirm dialog instead of destroying immediately (default on)', () => {
         const destroySession = vi.fn()
         stateOverrides = { connectionPhase: 'connected', sessions: twoSessions, activeSessionId: 's1', destroySession, confirmSessionClose: true }
@@ -2537,8 +2557,8 @@ describe('App', () => {
     // `handleCloseSession` / `handleRestartSession` only invoked the store's
     // `destroySession` and left the ref entries behind. For a long-running
     // dashboard with frequent session churn the maps would grow unbounded
-    // (each holding the full pasted-text content) — see #3800. The fix wires
-    // a per-session eviction into both handlers. These tests assert observable
+    // (each holding the full pasted-text content) — see #3800. Evict only
+    // when the roster confirms removal (#10415). These tests assert observable
     // proof of cleanup: a session whose composer had a paste chip, once
     // closed, must not "remember" it when its sessionId is later re-presented
     // to the dashboard.
@@ -2559,6 +2579,30 @@ describe('App', () => {
         createdAt: 2, conversationId: null, provider: 'claude-sdk', worktree: false,
       },
     ]
+
+    it('keeps a draft and pasted text across a refused close with confirmation off (#10415)', () => {
+      const destroySession = vi.fn()
+      stateOverrides = {
+        connectionPhase: 'connected', activeSessionId: 's1', confirmSessionClose: false, destroySession,
+        sessions: twoSessions.map(s => ({ ...s, worktree: true })),
+      }
+      const { rerender } = render(<App />)
+      const composer = () => screen.getByRole('textbox', { name: /message input/i })
+      fireEvent.change(composer(), { target: { value: 'Keep this draft' } })
+      fireEvent.paste(composer(), {
+        clipboardData: { files: [], items: [], getData: (type: string) => type === 'text/plain' ? bigText(30) : '' },
+      })
+      expect(screen.getByTestId('pasted-text-chips')).toBeInTheDocument()
+      // Close the background tab. A refusal leaves both sessions in the list.
+      stateOverrides = { ...stateOverrides, activeSessionId: 's2' }
+      rerender(<App />)
+      fireEvent.click(within(screen.getByTestId('session-tab-s1')).getByTestId('tab-close'))
+      expect(destroySession).toHaveBeenCalledExactlyOnceWith('s1')
+      stateOverrides = { ...stateOverrides, activeSessionId: 's1' }
+      rerender(<App />)
+      expect((composer() as HTMLTextAreaElement).value).toContain('Keep this draft')
+      expect(screen.getByTestId('pasted-text-chips')).toBeInTheDocument()
+    })
 
     it('evicts paste blocks for the closed session so re-presenting the id starts clean', () => {
       const destroySessionFn = vi.fn()
@@ -5643,6 +5687,27 @@ describe('#7535 — the OS turn-complete notification click applies no half-swit
     fireEvent.click(screen.getByTestId('sidebar-panel-slot-launcher-control-room'))
     expect(screen.getByTestId('control-room-main')).toBeInTheDocument()
   }
+
+  it('announces the next turn when the previous interruption and restart render together (#10399)', () => {
+    stateOverrides = {
+      connectionPhase: 'connected',
+      sessions: [ALPHA, BETA],
+      activeSessionId: 's2',
+      sessionStates: { s1: sessionState(false), s2: sessionState(true) },
+    }
+    const { rerender } = render(<App />)
+    const restart = { notificationTurn: { stopped: false }, lastTurnStoppedAt: Date.now() }
+    for (const isIdle of [false, true]) {
+      stateOverrides = {
+        ...stateOverrides,
+        sessionStates: { s1: { ...sessionState(isIdle), ...restart }, s2: sessionState(true) },
+      }
+      rerender(<App />)
+    }
+    act(() => { vi.advanceTimersByTime(STOP_SIGNAL_GRACE_MS + 1) })
+    expect(sendNativeNotificationMock).toHaveBeenCalledOnce()
+    expect(sendNativeNotificationMock).toHaveBeenCalledWith('Chroxy: Alpha', expect.objectContaining({ sessionId: 's1' }))
+  })
 
   it('CONTROL: a LISTED session jumps, and the click closes the Control Room', () => {
     // The success path is unchanged, and it is asserted first so the two

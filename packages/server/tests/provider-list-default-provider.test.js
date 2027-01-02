@@ -12,6 +12,7 @@
  *     it out instead of letting a user pick a provider that will fail the
  *     moment a session is created with it.
  */
+import * as nodeModule from 'node:module'
 import { describe, it, beforeEach } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
@@ -38,6 +39,9 @@ const SETUP = pathToFileURL(join(__dirname, '_setup.mjs')).href
 const REJECT_HOOK = pathToFileURL(join(__dirname, 'fixtures', 'reject-node-pty-import.mjs')).href
 const SUCCESS_HOOK = pathToFileURL(join(__dirname, 'fixtures', 'resolve-node-pty-import-success.mjs')).href
 const PROBE_CHILD = join(__dirname, 'fixtures', 'node-pty-probe-child.mjs')
+
+// The fixture hooks use module.registerHooks, which Node.js 22.13 and 22.14 do not have.
+const NEEDS_REGISTER_HOOKS = typeof nodeModule.registerHooks === 'function' ? false : 'module.registerHooks is not available'
 
 describe('listProviders() marks claude-tui unavailable when node-pty cannot load (#8151 C3)', () => {
   it('nodePtyAvailable: false → claude-tui auth.ready is false with an actionable hint', () => {
@@ -137,7 +141,7 @@ describe('node-pty-probe.js — probe once and cache (#8151 C3)', () => {
     return JSON.parse(lines[lines.length - 1])
   }
 
-  it('probeNodePtyAvailable() returns false (and caches false) when the real import(\'node-pty\') rejects, resolving exactly once across two calls', () => {
+  it('probeNodePtyAvailable() returns false (and caches false) when the real import(\'node-pty\') rejects, resolving exactly once across two calls', { skip: NEEDS_REGISTER_HOOKS }, () => {
     const countFile = join(mkdtempSync(join(tmpdir(), 'chroxy-pty-probe-count-')), 'count')
     try {
       const result = runProbeChild(REJECT_HOOK, countFile)
@@ -149,7 +153,7 @@ describe('node-pty-probe.js — probe once and cache (#8151 C3)', () => {
     }
   })
 
-  it('probeNodePtyAvailable() returns true (and caches true) when the real import(\'node-pty\') resolves, resolving exactly once across two calls', () => {
+  it('probeNodePtyAvailable() returns true (and caches true) when the real import(\'node-pty\') resolves, resolving exactly once across two calls', { skip: NEEDS_REGISTER_HOOKS }, () => {
     const countFile = join(mkdtempSync(join(tmpdir(), 'chroxy-pty-probe-count-')), 'count')
     try {
       const result = runProbeChild(SUCCESS_HOOK, countFile)
@@ -167,7 +171,7 @@ describe('node-pty-probe.js — probe once and cache (#8151 C3)', () => {
   // WIRED together the way production uses them: a boot-time probe, then
   // `listProviders()` called with NO argument, reading whatever got
   // cached. This closes that gap with a real child process.
-  it('listProviders() with NO injection reads the boot-time probe\'s cache: claude-tui auth.ready is false after a real import failure', () => {
+  it('listProviders() with NO injection reads the boot-time probe\'s cache: claude-tui auth.ready is false after a real import failure', { skip: NEEDS_REGISTER_HOOKS }, () => {
     const stdout = execFileSync(
       process.execPath,
       ['--import', SETUP, '--import', REJECT_HOOK, join(__dirname, 'fixtures', 'node-pty-probe-then-listproviders-child.mjs')],

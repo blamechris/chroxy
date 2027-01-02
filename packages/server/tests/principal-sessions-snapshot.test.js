@@ -93,7 +93,7 @@ describe('principal_sessions_snapshot', () => {
     mgr = new SessionManager({ skipPreflight: true, maxSessions, defaultCwd: '/tmp', stateFilePath: join(dir, 'state.json') })
     return mgr
   }
-  const create = (over = {}) => mgr.createSession({ cwd: '/tmp', provider: 'test-principal-roster', ...over })
+  const create = (over = {}) => mgr.createSession({ cwd: '/tmp', provider: 'test-principal-roster', nameOrigin: 'explicit', ...over })
   const sessionOf = (id) => mgr.getSession(id).session
 
   function ctxFor(manager, { pending = new Map() } = {}) {
@@ -605,6 +605,31 @@ describe('principal_sessions_snapshot', () => {
       assert.equal(sent[0].sessions[1].declaredStatus, null)
     })
 
+    it('principal projections omit a decision inherited by a later declaration', (t) => {
+      t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_000_000 })
+      makeManager()
+      const id = create()
+      mgr.setDeclaredStatus(id, { state: 'blocked', summary: 'earlier', decision: 'Choose a rollout strategy' })
+      t.mock.timers.tick(10)
+      const fixture = tempPrincipalDir({ audit: true })
+      const store = testPrincipalStore(fixture.path, { now: () => Date.now() })
+      try {
+        insertPrincipal(store, { scope: 'observe', constraints: { sessionIds: [id] } })
+        t.mock.timers.tick(10)
+        const status = mgr.setDeclaredStatus(id, { state: 'running', summary: 'current' })
+        assert.equal(status.decision, 'Choose a rollout strategy', 'the canonical declaration retains the decision')
+        const { ctx, sent } = ctxFor(mgr)
+        ctx.services.principalStore = store
+        ask(principal([id]), ctx, { sessionIds: [id] })
+        assert.equal(sent[0].sessions[0].declaredStatus.summary, 'current')
+        assert.equal(Object.hasOwn(sent[0].sessions[0].declaredStatus, 'decision'), false)
+        const frame = frameForPrincipal(principal([id]), {
+          ...sent[0], sessions: [{ ...sent[0].sessions[0], declaredStatus: status }],
+        }, { sessionExists: () => true })
+        assert.equal(Object.hasOwn(frame.sessions[0].declaredStatus, 'decision'), false)
+      } finally { fixture.cleanup() }
+    })
+
     it('declared status that does not validate is not relayed, and secrets in its text are redacted', () => {
       makeManager()
       const id = create()
@@ -706,7 +731,7 @@ describe('principal_sessions_snapshot', () => {
 
   describe('frameForPrincipal rebuilds every row from its whitelists', () => {
     const client = principalClient({ principal: { tier: 'observe', constraints: { sessionIds: ['sess-1'] } } })
-    const opts = { sessionExists: (id) => id === 'sess-1' || id === 'sess-2' }
+    const opts = { sessionExists: (id) => id === 'sess-1' || id === 'sess-2', sessionName: () => 'One' }
     const goodRow = () => ({
       sessionId: 'sess-1', name: 'One', provider: 'claude-sdk',
       status: { isBusy: true, busyReason: 'turn', starting: false },
@@ -800,7 +825,7 @@ describe('principal_sessions_snapshot', () => {
       const a = create({ name: 'Granted' })
       const hidden = create({ name: 'Hidden' })
       mgr.setDeclaredStatus(a, { state: 'idle', summary: 'ready' })
-      const fixture = tempPrincipalDir()
+      const fixture = tempPrincipalDir({ audit: true })
       cleanups.push(fixture.cleanup)
       const store = testPrincipalStore(fixture.path)
       const { token } = insertPrincipal(store, { principalId: 'pr-1', label: 'planner', scope: 'observe', constraints: { sessionIds: [a] } })
@@ -815,7 +840,7 @@ describe('principal_sessions_snapshot', () => {
       const all = await reply('q1', {})
       assert.equal(all.type, 'principal_sessions_snapshot_result')
       assert.deepEqual(all.sessions.map((r) => r.sessionId), [a])
-      assert.equal(all.sessions[0].declaredStatus.summary, 'ready')
+      assert.equal(all.sessions[0].declaredStatus, null, 'the declaration predates the principal')
       assert.equal(ServerPrincipalSessionsSnapshotResultSchema.safeParse(all).success, true)
       assert.equal(JSON.stringify(all).includes(hidden), false)
       assert.equal(JSON.stringify(all).includes('Hidden'), false)

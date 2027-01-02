@@ -486,9 +486,7 @@ describe('deleted session worktree warning (#8857)', () => {
     const id = mgr.createSession({ cwd: repo, worktree: true })
     const entry = mgr.getSession(id)
     const dir = entry.worktreePath
-    // A turn edge fires, the check is in flight, then chroxy destroys the session
-    // (which removes the worktree) before the check resolves.
-    // The check is held open and answers "missing", as it would after the removal.
+    // A "missing" answer arrives after the session itself was destroyed.
     let release
     const gate = new Promise((r) => { release = r })
     mgr._worktreeDirExists = () => {
@@ -498,7 +496,8 @@ describe('deleted session worktree warning (#8857)', () => {
     }
     entry.session.emit('turn_state', { active: false })
     mgr.destroySession(id)
-    assert.ok(!existsSync(dir), 'chroxy removed the worktree')
+    assert.equal(mgr.getSession(id), null)
+    assert.ok(existsSync(dir), 'closing the session retained the worktree')
     release()
     await Promise.all(pending.splice(0))
     await new Promise((r) => setImmediate(r))

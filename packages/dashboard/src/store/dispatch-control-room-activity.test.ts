@@ -40,6 +40,8 @@ import {
 } from './message-handler'
 import {
   createEmptyActivityState,
+  createNeedsYouSelector,
+  MAX_TERMINAL_ENTRIES_PER_SESSION,
   selectActivityTree,
   selectCrossSessionActivity,
   type ActivityEntry,
@@ -216,6 +218,54 @@ describe('Control Room activity dispatch (#5163)', () => {
     expect(tree).toHaveLength(1)
     expect(tree[0]!.entry.status).toBe('done')
     expect(tree[0]!.entry.endedAt).toBe(5000)
+  })
+
+  const ask = { type: 'user_question', sessionId: SESSION_ID, toolUseId: 'q', questions: [{ question: 'Example?' }] }
+  // A new selector each time, as when the user opens the list after the event.
+  const rows = () => createNeedsYouSelector()({
+    sessions: [{ sessionId: SESSION_ID, name: 'Example' }],
+    sessionStates: store.getState().sessionStates,
+    activity: store.getState().activity,
+  }).rows.map(row => row.reason)
+
+  it('keeps a timed-out or stopped question out of Needs you across pruning and resync while unmounted', () => {
+    handleMessage(ask, ctx() as never)
+    expect(rows()).toEqual(['Question'])
+    // Timeout and Stop both produce this failed tool entry without an answer frame.
+    const ended = runningEntry('blocked:q', { kind: 'tool', label: 'Waiting for your answer', status: 'failed', endedAt: 1010 })
+    handleMessage(delta('ended', ended), ctx() as never)
+    for (let i = 0; i <= MAX_TERMINAL_ENTRIES_PER_SESSION; i++) {
+      handleMessage(delta('ended', runningEntry('later-' + i, { status: 'done', endedAt: 1020 + i })), ctx() as never)
+    }
+    expect(store.getState().activity.bySession[SESSION_ID]?.byId[ended.id]).toBeUndefined()
+    const messages = () => store.getState().sessionStates[SESSION_ID]!.messages
+    expect(messages()).toHaveLength(1)
+    expect(messages()[0]?.answered).toBeUndefined()
+    expect(rows()).toEqual([])
+    handleMessage(snapshot([]), ctx() as never)
+    handleMessage({ ...ask, historySeq: 1 }, ctx() as never)
+    expect(rows()).toEqual([])
+    // A live reassertion of a still-pending question refreshes the same bubble.
+    const heldId = messages()[0]!.id
+    handleMessage(ask, ctx() as never)
+    expect(messages().map(m => m.id)).toEqual([heldId])
+    expect(rows()).toEqual(['Question'])
+  })
+
+  it.each([true, false])('keeps a live question ended during replay retired after resync (full=%s)', fullHistory => {
+    handleMessage({ type: 'history_replay_start', sessionId: SESSION_ID, fullHistory }, ctx() as never)
+    handleMessage({ ...ask, historySeq: 3 }, ctx() as never)
+    expect(rows()).toEqual([])
+    handleMessage(ask, ctx() as never)
+    expect(rows()).toEqual(['Question'])
+    handleMessage(delta('ended', runningEntry('blocked:q', { kind: 'tool', status: 'failed', endedAt: 1010 })), ctx() as never)
+    handleMessage(snapshot([]), ctx() as never)
+    handleMessage({ type: 'history_replay_end', sessionId: SESSION_ID }, ctx() as never)
+    expect(store.getState().sessionStates[SESSION_ID]?.messages).toMatchObject([{ toolUseId: 'q' }])
+    expect(store.getState().sessionStates[SESSION_ID]?.messages[0]?.answered).toBeUndefined()
+    expect(rows()).toEqual([])
+    handleMessage({ ...ask, toolUseId: 'next' }, ctx() as never)
+    expect(rows()).toEqual(['Question'])
   })
 
   it('builds parent→child hierarchy from a delta with parentId', () => {

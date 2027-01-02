@@ -71,7 +71,7 @@ const DETAIL_STYLE: CSSProperties = {
   display: 'block',
   marginTop: 4,
   fontSize: '0.8em',
-  opacity: 0.75,
+  opacity: 0.85,
 }
 
 export function ContainerLostBanner({

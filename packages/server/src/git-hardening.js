@@ -240,7 +240,7 @@ export function assertSessionGitConfig(config, { transport = false } = {}) {
 }
 
 /** Production runner; injected exec seams in callers replace this whole runner. */
-export async function execFileWithGitConfig(file, args, options = {}) {
+export async function execFileWithGitConfig(file, args, options = {}, beforeSpawn) {
   const isGit = file === 'git' || file === getGitBinary()
   const isGh = /^gh(?:\.exe)?$/i.test(basename(file))
   if (!isGit && (!isGh || !options.cwd)) return execFileAsync(file, args, options)
@@ -250,6 +250,8 @@ export async function execFileWithGitConfig(file, args, options = {}) {
   assertSessionGitConfig(config)
   assertHostGitAllowed(cwd)
   if (isGit) assertGitOperationAllowed(args, cwd)
+  // Synchronous admission hook: after async preparation, immediately before spawn.
+  beforeSpawn?.()
   return execFileAsync(file, isGit ? [...config.args, ...args] : args, { ...options, env: gitConfigEnv(config.args, options.env) })
 }
 

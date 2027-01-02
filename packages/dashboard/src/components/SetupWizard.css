@@ -95,13 +95,14 @@
   color: var(--status-connected);
 }
 
+.setup-wizard-dep-row--error .setup-wizard-dep-icon,
 .setup-wizard-dep-row--fail .setup-wizard-dep-icon {
   color: var(--accent-red);
 }
 
 .setup-wizard-dep-row--unknown .setup-wizard-dep-icon,
 .setup-wizard-dep-row--checking .setup-wizard-dep-icon {
-  color: var(--warning-fg);
+  color: var(--warning-indicator, var(--warning-fg));
 }
 
 .setup-wizard-dep-label {
@@ -112,6 +113,12 @@
 .setup-wizard-dep-detail {
   color: var(--text-muted);
   font-size: 0.85em;
+}
+
+.setup-wizard-dep-hint,
+.setup-wizard-error {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .setup-wizard-dep-hint {

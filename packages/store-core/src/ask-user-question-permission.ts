@@ -204,7 +204,7 @@ export function msUntilAwaitingPermissionRelease(
   return soonest
 }
 
-function scanQuestionCards(
+export function scanQuestionCards(
   messages: readonly ChatMessage[] | undefined | null,
   resolvedPermissions: Record<string, string> | undefined | null,
   now: number,

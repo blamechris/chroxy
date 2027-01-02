@@ -1,10 +1,13 @@
-import { it } from 'node:test'
+import { it, mock } from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
-import { SessionManager } from '../src/session-manager.js'
 import { SessionLockManager } from '../src/session-lock.js'
 import { SessionMessageHistory } from '../src/session-message-history.js'
-import { SchedulerEngine } from '../src/scheduler.js'
+
+// Avoid even the import-time lookup of the Git executable.
+mock.module('../src/git.js', { namedExports: { GIT: 'unused' } })
+const { SessionManager } = await import('../src/session-manager.js')
+const { SchedulerEngine } = await import('../src/scheduler.js')
 
 // Use the real close callbacks and lock, but no provider, storage, Git or timers.
 function fixture() {
@@ -29,7 +32,8 @@ function fixture() {
     _queueLiveEntryForArchive: (id, live, reason) => archived.push({ id, reason, history: [...sm._history.getHistory(id)] }),
     _cleanupSessionMaps: id => sm._sessions.delete(id),
     _flushPersistOrWarn() {},
-    _removeWorktreeFiles: (path, repo, id, force) => removals.push({ path, force }),
+    _markWorktreeRetained: id => outcomes.push(`marked ${id}`),
+    _removeWorktree: path => removals.push(path),
     unsavedWorktreeWork: () => ({ has: false, kinds: [], samples: {} }),
   })
   sm._wireIdleTimeout()
@@ -42,7 +46,8 @@ for (const reason of ['idle_timeout', 'respawn_exhausted']) {
   it(`${reason} ends the session but never cleans up a worktree changed by teardown`, () => {
     const { sm, session, entry, removals, archived, outcomes, notices } = fixture()
     const alerts = []
-    sm.on('session_timeout', data => alerts.push(data))
+    sm.on('session_timeout', data => { alerts.push(data); outcomes.push('timeout') })
+    sm.on('session_event', e => { if (e.event === 'message') outcomes.push('notice') })
     sm._wireSessionEvents('first', session)
     session.destroy = () => {
       outcomes.push('ended')
@@ -51,7 +56,7 @@ for (const reason of ['idle_timeout', 'respawn_exhausted']) {
     }
     if (reason === 'idle_timeout') sm._timeoutManager.emit('timeout', { sessionId: 'first', idleMs: 60000 })
     else session.emit('respawn_exhausted', { reason: 'gave up' })
-    assert.deepEqual(outcomes, ['ended', 'first'])
+    assert.deepEqual(outcomes, ['marked first', 'notice', ...(reason === 'idle_timeout' ? ['timeout'] : []), 'ended', 'first'])
     assert.deepEqual(removals, [])
     assert.deepEqual(alerts, reason === 'idle_timeout' ? [{ sessionId: 'first', name: 'Example', idleMs: 60000 }] : [])
     assert.equal(archived.length, 1)
@@ -59,6 +64,26 @@ for (const reason of ['idle_timeout', 'respawn_exhausted']) {
     assert.deepEqual(notices.map(n => n.sessionId), ['first'])
     assert.match(notices[0].data.content, /synthetic-folder/)
     assert.deepEqual(archived[0].history.map(m => m.content), [notices[0].data.content])
+  })
+
+  it(`${reason} keeps the session visible if the marker cannot be confirmed`, () => {
+    const { sm, session, entry, outcomes, notices, archived, removals } = fixture()
+    sm._wireSessionEvents('first', session)
+    sm._markWorktreeRetained = () => { throw new Error('unconfirmed') }
+    sm.on('session_timeout', () => outcomes.push('timeout'))
+    const end = () => reason === 'idle_timeout'
+      ? sm._timeoutManager.emit('timeout', { sessionId: 'first', idleMs: 60000 })
+      : session.emit('respawn_exhausted', { reason: 'gave up' })
+    end()
+    end()
+    assert.equal(sm.getSession('first'), entry)
+    assert.deepEqual([outcomes, archived, removals], [[], [], []])
+    assert.equal(notices.length, 1)
+    assert.match(notices[0].data.content, /kept open.*could not confirm/i)
+    sm._markWorktreeRetained = () => outcomes.push('marked')
+    end()
+    assert.deepEqual(outcomes, ['marked', ...(reason === 'idle_timeout' ? ['timeout'] : []), 'ended', 'first'])
+    assert.deepEqual(removals, [])
   })
 }
 
@@ -77,7 +102,7 @@ it('keeps an isolated worktree even if boundary registration fails and the provi
   }
   sm._timeoutManager.emit('timeout', { sessionId: 'first', idleMs: 60000 })
   await Promise.resolve()
-  assert.deepEqual(outcomes, ['first', 'late write'])
+  assert.deepEqual(outcomes, ['marked first', 'first', 'late write'])
   assert.deepEqual(boundaries, ['synthetic-folder'])
   assert.deepEqual(removals, [])
 })
@@ -102,7 +127,7 @@ it('a previous provider exhausting its restarts does not end its replacement', (
   assert.deepEqual(notices, [])
 })
 
-function removeTask(sm, entry) {
+function removeTask(sm, entry, beforeRemoval) {
   entry.metadata = { scheduledTaskId: 'daily' }
   let task = { id: 'daily', name: 'Morning' }
   const engine = new SchedulerEngine({
@@ -113,10 +138,28 @@ function removeTask(sm, entry) {
   })
   engine.start()
   assert.equal(engine.scheduledSessionIds.get('daily'), 'first')
+  beforeRemoval?.()
   task = null
   engine.refresh()
   assert.equal(engine.scheduledSessionIds.size, 0)
 }
+
+it('closes an ordinary scheduled session without a worktree or marker', async () => {
+  const { sm, entry, outcomes, notices, removals } = fixture()
+  entry.worktreePath = null
+  removeTask(sm, entry)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(outcomes, ['ended', 'first'])
+  assert.deepEqual([notices, removals], [[], []])
+})
+
+it('does not close or mark a session the user took over before task deletion', async () => {
+  const { sm, entry, outcomes, notices, removals } = fixture()
+  removeTask(sm, entry, () => assert.equal(sm.releaseScheduledOwnership('first', 'daily'), true))
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(sm.getSession('first'), entry)
+  assert.deepEqual([outcomes, notices, removals], [[], [], []])
+})
 
 it('leaves an already dirty scheduled worktree open without starting a close', () => {
   const { sm, entry, notices, outcomes, removals } = fixture()
@@ -141,9 +184,30 @@ it('keeps a scheduled worktree if the manager cannot check under a lock', () => 
   assert.deepEqual(removals, [])
 })
 
+it('releases the scheduled session and explains an unconfirmed marker without claiming a close', async () => {
+  const { sm, entry, outcomes, notices, archived, removals } = fixture()
+  sm._markWorktreeRetained = () => {
+    outcomes.push(sm._locks.isLocked('first') ? 'locked' : 'unlocked')
+    throw new Error('unconfirmed')
+  }
+  removeTask(sm, entry)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(sm.getSession('first'), entry)
+  assert.equal(entry.metadata, null)
+  assert.deepEqual(outcomes, ['locked'])
+  assert.deepEqual([archived, removals], [[], []])
+  assert.equal(notices.length, 1)
+  assert.match(notices[0].data.content, /kept open.*could not confirm/i)
+})
+
 for (const kind of ['modified', 'unreadable', null]) {
   it(`deleting a scheduled task rechecks under the lock (${kind || 'clean'})`, async () => {
-    const { sm, entry, outcomes, notices, removals } = fixture()
+    const { sm, entry, session, outcomes, notices, removals } = fixture()
+    session.destroy = () => {
+      outcomes.push('ended')
+      entry.worktreePath = 'changed'
+      queueMicrotask(() => outcomes.push('late write'))
+    }
     const release = await sm._locks.acquire('first')
     let changed = false
     const checks = []
@@ -166,8 +230,8 @@ for (const kind of ['modified', 'unreadable', null]) {
       assert.match(notices[0].data.content, /Morning.*kept open/)
       assert.match(notices[0].data.content, kind === 'modified' ? /uncommitted changes/ : /could not be read/)
     } else {
-      assert.deepEqual(outcomes, ['ended', 'first'])
-      assert.deepEqual(removals, [{ path: 'synthetic-folder', force: false }])
+      assert.deepEqual(outcomes, ['marked first', 'ended', 'first', 'late write'])
+      assert.deepEqual(removals, [])
       assert.deepEqual(notices, [])
     }
   })

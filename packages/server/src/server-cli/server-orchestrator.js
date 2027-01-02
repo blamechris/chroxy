@@ -179,7 +179,7 @@ export class ServerOrchestrator {
     // tokens themselves stay valid on disk across the restart.
     if (this._pairingManager) this._pairingManager.destroy()
     if (this._tunnel) await this._tunnel.stop()
-    this._removeConnectionInfo()
+    this._removeConnectionInfo(process.pid)
     this._exit(0)
   }
 

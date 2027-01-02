@@ -167,10 +167,10 @@ describe('cursor reasons', () => {
     assert.equal(journal.resolveCursor(SID, 'garbage').gap.reason, 'unknown_cursor')
   })
 
-  it('a holder that had seen nothing (seq 0) loses nothing to a different journal id', () => {
+  it('a seq-zero cursor from a different journal is still unknown', () => {
     const { journal } = makeJournal()
     journal.record(msg(1))
-    assert.equal(journal.resolveCursor(SID, { sessionId: SID, journalId: 'old', seq: 0 }).gap, null)
+    assert.equal(journal.resolveCursor(SID, { sessionId: SID, journalId: 'old', seq: 0 }).gap.reason, 'unknown_cursor')
   })
 
   it('a deliberate reset mints a new id; the old cursor reports journal_reset and replay starts at the new window', () => {
@@ -442,27 +442,28 @@ describe('floor provenance: the result of a floored tool call is replaced by a p
     assert.equal(resultOf(journal, 't1').data.result, FLOORED_RESULT_PLACEHOLDER)
   })
 
-  it('a request with no toolUseId (the other pipeline) is matched to the NEXT call of that tool', () => {
+  it('a floored request with no toolUseId withholds every result until the turn ends', () => {
     const { journal } = makeJournal()
+    journal.record(start('open', 'read')) // some providers name the tool differently on the request
     journal.record(perm({ floored: true }))
-    journal.record(start('t7'))
-    journal.record(result('t7'))
-    assert.equal(resultOf(journal, 't7').data.result, FLOORED_RESULT_PLACEHOLDER)
-    // a later call of the same tool is not floored: the pending request was consumed
-    journal.record(start('t8'))
-    journal.record(result('t8', 'fine'))
-    assert.equal(resultOf(journal, 't8').data.result, 'fine')
+    journal.record(result('open'))
+    for (const [id, tool] of [['t7', 'Read'], ['t8', 'Read'], ['t9', 'Bash']]) {
+      journal.record(start(id, tool))
+      journal.record(result(id))
+    }
+    for (const id of ['open', 't7', 't8', 't9']) assert.equal(resultOf(journal, id).data.result, FLOORED_RESULT_PLACEHOLDER, id)
+    journal.record({ type: 'agent_idle', sessionId: SID })
+    journal.record(start('t10'))
+    journal.record(result('t10', 'fine'))
+    assert.equal(resultOf(journal, 't10').data.result, 'fine')
   })
 
-  it('a request with no toolUseId that arrives AFTER the call started matches the open call of that tool', () => {
+  it('a request with no toolUseId that is not floored withholds nothing', () => {
     const { journal } = makeJournal()
-    journal.record(start('t9'))
-    journal.record(start('t10', 'Bash'))
-    journal.record(perm({ floored: true }))
-    journal.record(result('t9'))
-    journal.record(result('t10', 'bash output'))
-    assert.equal(resultOf(journal, 't9').data.result, FLOORED_RESULT_PLACEHOLDER)
-    assert.equal(resultOf(journal, 't10').data.result, 'bash output', 'a different tool is untouched')
+    journal.record(perm({ floored: false }))
+    journal.record(start('t7'))
+    journal.record(result('t7', 'ordinary output'))
+    assert.equal(resultOf(journal, 't7').data.result, 'ordinary output')
   })
 
   it('streamed tool input is never journaled, floored or not', () => {
@@ -893,27 +894,6 @@ describe('the floor latch and unknown provenance (#9118 round 2)', () => {
     journal.record(start('ord'))
     journal.record(result('ord', 'fine'))
     assert.equal(resultOf(journal, 'ord').data.result, FLOORED_RESULT_PLACEHOLDER, 'still latched')
-  })
-
-  it('65 distinct tool names of id-less verdicts latch, and the turn end clears it (and the pending verdicts)', () => {
-    const journal = big()
-    for (let i = 0; i < 65; i++) journal.record(perm({ floored: true, tool: `Tool${i}` }))
-    journal.record(start('x', 'Other'))
-    journal.record(result('x'))
-    assert.equal(resultOf(journal, 'x').data.result, FLOORED_RESULT_PLACEHOLDER)
-    journal.record({ type: 'result', sessionId: SID, cost: 0 }) // the turn ends
-    journal.record(start('y', 'Other'))
-    journal.record(result('y', 'clear again'))
-    assert.equal(resultOf(journal, 'y').data.result, 'clear again', 'unstuck at the turn boundary')
-  })
-
-  it('a pending verdict is retired at the turn end, so it cannot match a call of the NEXT turn', () => {
-    const journal = big()
-    journal.record(perm({ floored: true, tool: 'Read' })) // never matched to a call
-    journal.record({ type: 'agent_idle', sessionId: SID })
-    journal.record(start('n1', 'Read'))
-    journal.record(result('n1', 'next turn'))
-    assert.equal(resultOf(journal, 'n1').data.result, 'next turn')
   })
 
   it('a result whose id was never seen open is withheld; a duplicate result is withheld', () => {

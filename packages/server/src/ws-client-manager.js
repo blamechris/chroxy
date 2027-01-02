@@ -470,7 +470,7 @@ export class WsClientManager extends EventEmitter {
     let network = 0
     let source = 0
     for (const [ws, client] of this.clients) {
-      if (client.authenticated || ws.readyState !== 1) continue
+      if (client.authenticated || client.principalTokenPresented === true || ws.readyState !== 1) continue
       if (client.preAuthLocal !== true) network++
       if (client.preAuthSource === sourceKey) source++
     }

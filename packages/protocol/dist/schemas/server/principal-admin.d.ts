@@ -28,6 +28,7 @@ export declare const ServerPrincipalAdminEntrySchema: z.ZodObject<{
         revoked: "revoked";
         invalid: "invalid";
         live: "live";
+        audit_unavailable: "audit_unavailable";
     }>;
 }, z.core.$strip>;
 export declare const ServerPrincipalAdminResultSchema: z.ZodObject<{
@@ -68,6 +69,7 @@ export declare const ServerPrincipalAdminResultSchema: z.ZodObject<{
             revoked: "revoked";
             invalid: "invalid";
             live: "live";
+            audit_unavailable: "audit_unavailable";
         }>;
     }, z.core.$strip>>>;
     principalId: z.ZodOptional<z.ZodString>;

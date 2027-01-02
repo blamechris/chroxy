@@ -459,6 +459,7 @@ export function handleMessage(
 
   const chatMessage: ChatMessage = {
     id: resolvedMessageId,
+    ...(msgType === 'user_input' && msg.source === 'daemon' ? { source: 'daemon' as const } : {}),
     ...(attempt !== undefined ? { attempt } : {}),
     ...(notSent !== undefined ? { notSent } : {}),
     type: msgType as ChatMessage['type'],

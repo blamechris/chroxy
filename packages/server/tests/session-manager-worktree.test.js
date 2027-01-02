@@ -7,7 +7,7 @@
  */
 import { describe, it, before, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, existsSync, renameSync, readFileSync, writeFileSync } from 'fs'
+import { mkdtempSync, rmSync, existsSync, renameSync, readFileSync, writeFileSync, symlinkSync, realpathSync } from 'fs'
 import { join, dirname } from 'path'
 import { tmpdir } from 'os'
 import { execFileSync } from 'child_process'
@@ -16,6 +16,8 @@ import { SessionManager, WorktreeError } from '../src/session-manager.js'
 import { GIT } from '../src/git.js'
 import { disableRepoAutoGc, rmDirRobust } from './test-helpers.js'
 import { declareUnknownCustomization } from './helpers/provider-customization.js'
+import { principalMaySee, principalPolicyOptsFromCtx } from '../src/principal-policy.js'
+import { principalClient } from './principal-test-helpers.js'
 
 // ---------------------------------------------------------------------------
 // Register a no-op stub provider (avoids importing real SDK/CLI sessions)
@@ -64,6 +66,10 @@ before(async () => {
     start() { throw new Error('simulated start failure on restore') }
   }
   registerProvider('stub-worktree-failstart', FailStartSession)
+  class ResumeSession extends StubSession {
+    static get capabilities() { return { ...super.capabilities, resume: true } }
+  }
+  registerProvider('stub-worktree-resume', ResumeSession)
 })
 
 // ---------------------------------------------------------------------------
@@ -132,6 +138,162 @@ describe('SessionManager worktree isolation', () => {
     mgr.destroyAll()
   })
 
+  it('folder grants include a Chroxy worktree outside the project before and after restore', () => {
+    const externalBase = mkdtempSync(join(tmpdir(), 'chroxy-principal-worktrees-'))
+    const mgr = makeManager(gitRepo)
+    const restored = makeManager(gitRepo)
+    mgr._worktreeBase = externalBase
+    restored._worktreeBase = externalBase
+    const client = principalClient({ principal: { tier: 'observe', constraints: { cwdRoots: [gitRepo] } } })
+    try {
+      const id = mgr.createSession({ cwd: gitRepo, worktree: true })
+      const maySee = (manager) => principalMaySee(client, id, 'observe', principalPolicyOptsFromCtx({ sessions: { sessionManager: manager } })).ok
+      assert.equal(maySee(mgr), true, 'fresh worktree keeps its project scope')
+      mgr.serializeState()
+      restored.restoreState()
+      assert.ok(restored.getSession(id), 'the session was restored')
+      assert.equal(maySee(restored), true, 'persisted origin keeps the same scope')
+    } finally {
+      restored.destroyAll()
+      mgr.destroyAll()
+      rmSync(externalBase, { recursive: true, force: true })
+    }
+  })
+
+  it('saves a resolved origin at creation even when the requested project uses a link', () => {
+    const external = mkdtempSync(join(tmpdir(), 'chroxy-resolved-origin-'))
+    const link = join(external, 'project')
+    symlinkSync(gitRepo, link)
+    const mgr = makeManager(gitRepo)
+    mgr._worktreeBase = join(external, 'worktrees')
+    try {
+      const id = mgr.createSession({ cwd: link, worktree: true })
+      assert.equal(mgr.getSession(id).worktreeRepoDir, link)
+      assert.equal(mgr.getSession(id).worktreeOrigin, realpathSync.native(gitRepo))
+      const client = principalClient({ principal: { tier: 'observe', constraints: { cwdRoots: [gitRepo] } } })
+      const sees = (sessionId) => principalMaySee(client, sessionId, 'observe', principalPolicyOptsFromCtx({ sessions: { sessionManager: mgr } })).ok
+      assert.equal(sees(id), true)
+      const other = makeGitRepo()
+      try {
+        rmSync(link)
+        symlinkSync(other, link)
+        assert.equal(sees(id), true, 'repointing outward does not change the resolved saved origin')
+        const second = mgr.createSession({ cwd: link, worktree: true })
+        assert.equal(sees(second), false)
+        rmSync(link)
+        symlinkSync(gitRepo, link)
+        assert.equal(sees(second), false, 'repointing inward does not bring the other repository into scope')
+      } finally { rmDirRobust(other) }
+      mgr.serializeState()
+      const saved = JSON.parse(readFileSync(join(gitRepo, 'session-state.json'), 'utf8'))
+      assert.equal(saved.sessions.find((entry) => entry.id === id).worktreeRepoDir, link)
+      assert.equal(saved.sessions.find((entry) => entry.id === id).worktreeOrigin, realpathSync.native(gitRepo))
+    } finally {
+      mgr.destroyAll()
+      rmSync(external, { recursive: true, force: true })
+    }
+  })
+
+  it('keeps linked project spelling and folder grants through disk restore, retry and native archive restore', async () => {
+    const external = mkdtempSync(join(tmpdir(), 'chroxy-origin-lifecycle-'))
+    const link = join(external, 'project')
+    symlinkSync(gitRepo, link, 'dir')
+    const managers = []
+    const manager = () => {
+      const mgr = makeManager(gitRepo, { providerType: 'stub-worktree-resume' })
+      mgr._worktreeBase = join(external, 'worktrees')
+      managers.push(mgr)
+      return mgr
+    }
+    try {
+      const mgr = manager()
+      const normal = mgr.createSession({ cwd: link })
+      const id = mgr.createSession({ cwd: link, worktree: true })
+      const client = principalClient({ principal: { tier: 'observe', constraints: { cwdRoots: [link] } } })
+      const check = (current) => {
+        const entry = current.getSession(id)
+        assert.equal(entry.worktreeRepoDir, link, 'requested spelling is preserved')
+        assert.equal(entry.worktreeOrigin, realpathSync.native(gitRepo), 'checked origin is separate')
+        const rows = current.listSessions()
+        const ordinary = rows.find(row => row.sessionId === normal)
+        const isolated = rows.find(row => row.sessionId === id)
+        if (ordinary) assert.equal(isolated.repoCwd, ordinary.repoCwd || ordinary.cwd)
+        assert.equal(isolated.repoCwd, link)
+        assert.equal(principalMaySee(client, id, 'observe', principalPolicyOptsFromCtx({ sessions: { sessionManager: current } })).ok, true)
+      }
+      check(mgr)
+      mgr.serializeState()
+      const restored = manager()
+      restored.restoreState()
+      check(restored)
+      // A failed restore is persisted again before Retry reads it.
+      restored.getSession(id).session.resumeSessionId = 'origin-lifecycle'
+      restored._history.setHistory(id, [{ type: 'message', messageType: 'user_input', content: 'keep this session' }])
+      restored.serializeState()
+      const stateFile = join(gitRepo, 'session-state.json')
+      const saved = JSON.parse(readFileSync(stateFile, 'utf8'))
+      saved.sessions.find(row => row.id === id).provider = 'stub-worktree-failstart'
+      writeFileSync(stateFile, JSON.stringify(saved))
+      const retry = manager()
+      retry.restoreState()
+      assert.equal(retry.getSession(id), null)
+      assert.equal(retry._failedRestores.get(id).saved.worktreeOrigin, realpathSync.native(gitRepo))
+      retry.serializeState()
+      const parked = JSON.parse(readFileSync(stateFile, 'utf8')).sessions.find(row => row.id === id)
+      assert.equal(parked.worktreeOrigin, realpathSync.native(gitRepo), 'failed restore keeps the origin on disk')
+      retry._failedRestores.get(id).saved.provider = 'stub-worktree-resume'
+      assert.equal((await retry.retryFailedRestore(id)).ok, true)
+      check(retry)
+      retry._claudeTranscriptExists = () => true
+      retry.getSession(id).session.resumeSessionId = 'origin-lifecycle'
+      retry.destroySession(id)
+      await retry.whenArchiveIdle()
+      const row = retry.listArchivedSessions().sessions.find(row => row.sessionId === id)
+      assert.ok(row, 'session archived')
+      const diskArchive = await retry._sessionArchive.getSaved(row.archiveId)
+      assert.equal(diskArchive.saved.worktreeRepoDir, link)
+      assert.equal(diskArchive.saved.worktreeOrigin, realpathSync.native(gitRepo))
+      assert.equal((await retry.restoreArchivedSession(row.archiveId, 'native')).ok, true)
+      check(retry)
+    } finally {
+      for (const mgr of managers.reverse()) mgr.destroyAll()
+      rmSync(external, { recursive: true, force: true })
+    }
+  })
+
+  it('a rebuilt worktree no longer matches its project folder, and still matches by session id', () => {
+    const base = mkdtempSync(join(tmpdir(), 'chroxy-origin-rebuilt-'))
+    const managers = []
+    const manager = () => {
+      const mgr = makeManager(gitRepo)
+      mgr._worktreeBase = join(base, 'worktrees')
+      managers.push(mgr)
+      return mgr
+    }
+    const sees = (mgr, id, constraints) => principalMaySee({ ...principalClient({ principal: { tier: 'observe', constraints } }) },
+      id, 'observe', principalPolicyOptsFromCtx({ sessions: { sessionManager: mgr } })).ok
+    try {
+      const first = manager()
+      const id = first.createSession({ cwd: gitRepo, worktree: true })
+      assert.equal(sees(first, id, { cwdRoots: [realpathSync.native(gitRepo)] }), true)
+      first.serializeState()
+      rmSync(first.getSession(id).worktreePath, { recursive: true, force: true })
+      const second = manager()
+      second.restoreState()
+      assert.ok(existsSync(second.getSession(id).worktreePath), 'worktree was rebuilt')
+      assert.equal(second.getSession(id).worktreeOrigin, null)
+      assert.equal(sees(second, id, { cwdRoots: [realpathSync.native(gitRepo)] }), false)
+      assert.equal(sees(second, id, { sessionIds: [id] }), true)
+      second.serializeState()
+      const third = manager()
+      third.restoreState()
+      assert.equal(sees(third, id, { cwdRoots: [realpathSync.native(gitRepo)] }), false, 'also after the next restart')
+    } finally {
+      for (const mgr of managers.reverse()) mgr.destroyAll()
+      rmSync(base, { recursive: true, force: true })
+    }
+  })
+
   it('session provider receives the worktree path as its cwd', () => {
     const mgr = makeManager(gitRepo)
     const sessionId = mgr.createSession({ cwd: gitRepo, worktree: true })
@@ -143,7 +305,7 @@ describe('SessionManager worktree isolation', () => {
     mgr.destroyAll()
   })
 
-  it('destroySession removes the worktree directory', () => {
+  it('destroySession keeps the worktree without confirmation of writer exit', () => {
     const mgr = makeManager(gitRepo)
 
     // Need a second session so destroy does not hit "last session" guard in handler
@@ -155,7 +317,8 @@ describe('SessionManager worktree isolation', () => {
 
     mgr.destroySession(id1)
 
-    assert.ok(!existsSync(wtPath), 'worktree directory should be removed after destroySession')
+    assert.equal(mgr.getSession(id1), null)
+    assert.ok(existsSync(wtPath), 'worktree directory survives destroySession')
 
     mgr.destroyAll()
   })
@@ -212,7 +375,7 @@ describe('SessionManager worktree isolation', () => {
     assert.ok(existsSync(scratch), 'uncommitted work intact after restore')
 
     mgr2.destroySession(id)
-    assert.ok(!existsSync(wtPath), 'explicit destroySession still GCs the worktree')
+    assert.ok(existsSync(scratch), 'explicit destroySession preserves uncommitted work too')
     mgr2.destroyAll()
   })
 
@@ -220,7 +383,7 @@ describe('SessionManager worktree isolation', () => {
   // Pre-fix, serializeState dropped worktreePath/worktreeRepoDir, so a restored
   // session ran in the worktree dir but carried worktreePath:null — it never
   // GC'd the worktree on destroy (orphan accrual) and reported isolation:'none'.
-  it('rebinds the worktree on restore (no recreate, GC works, isolation preserved) (#5310)', () => {
+  it('rebinds the worktree on restore (no recreate, isolation preserved) (#5310)', () => {
     const mgr = makeManager(gitRepo)
     const id = mgr.createSession({ cwd: gitRepo, worktree: true })
     const wtPath = mgr.getSession(id).worktreePath
@@ -242,9 +405,8 @@ describe('SessionManager worktree isolation', () => {
     assert.equal(r.cwd, wtPath, 'cwd points at the worktree')
     assert.ok(existsSync(wtPath), 'rebind did not recreate/destroy the existing worktree')
 
-    // The actual payoff: GC now works post-restore (pre-fix it leaked).
     mgr2.destroySession(id)
-    assert.ok(!existsSync(wtPath), 'restored worktree session GCs its worktree on destroy')
+    assert.ok(existsSync(wtPath), 'restored worktree is retained on destroy')
     mgr2.destroyAll()
   })
 
@@ -351,7 +513,7 @@ describe('SessionManager worktree isolation', () => {
       assert.equal(history[2].subtype, 'missing_workspace')
 
       mgr2.destroySession(id)
-      assert.equal(existsSync(wtPath), false, 'the recreated worktree is still GC\'d on destroy')
+      assert.equal(existsSync(wtPath), true, 'the recreated worktree is retained on destroy')
       mgr2.destroyAll()
     })
 
@@ -744,7 +906,7 @@ describe('SessionManager worktree isolation', () => {
   })
 })
 
-describe('SessionManager _removeWorktree fallback (#2460)', () => {
+describe('SessionManager _removeWorktree retention (#2460)', () => {
   let gitRepo
   let externalWorktreeBase
 
@@ -760,7 +922,7 @@ describe('SessionManager _removeWorktree fallback (#2460)', () => {
     rmSync(externalWorktreeBase, { recursive: true, force: true })
   })
 
-  it('falls back to rmSync when repoDir is deleted before worktree removal', () => {
+  it('never falls back to direct removal when repoDir is gone', () => {
     const mgr = makeManager(gitRepo)
     mgr._worktreeBase = externalWorktreeBase
     const sessionId = mgr.createSession({ cwd: gitRepo, worktree: true })
@@ -781,15 +943,14 @@ describe('SessionManager _removeWorktree fallback (#2460)', () => {
     // Worktree directory still exists even though repo is gone
     assert.ok(existsSync(wtPath), 'worktree should still exist after repo is moved')
 
-    // destroySession should clean up the worktree via rmSync fallback
     mgr.destroySession(sessionId)
 
-    assert.ok(!existsSync(wtPath), 'worktree directory should be removed via rmSync fallback')
+    assert.ok(existsSync(wtPath), 'an unavailable repo cannot establish a safe removal')
 
     mgr.destroyAll()
   })
 
-  it('cleans up worktree via git when repoDir still exists (normal path)', () => {
+  it('keeps the external worktree even when repoDir still exists', () => {
     const mgr = makeManager(gitRepo)
     mgr._worktreeBase = externalWorktreeBase
     const sessionId = mgr.createSession({ cwd: gitRepo, worktree: true })
@@ -800,7 +961,7 @@ describe('SessionManager _removeWorktree fallback (#2460)', () => {
 
     mgr.destroySession(sessionId)
 
-    assert.ok(!existsSync(wtPath), 'worktree should be removed via git worktree remove')
+    assert.ok(existsSync(wtPath), 'the repository cannot confirm writer exit')
 
     mgr.destroyAll()
   })
@@ -816,7 +977,7 @@ describe('SessionManager _removeWorktree fallback (#2460)', () => {
     rmSync(wtPath, { recursive: true, force: true })
     assert.ok(!existsSync(wtPath), 'worktree should already be gone')
 
-    // Should not throw — both git removal and rmSync fallback handle missing dirs
+    // A missing directory should not prevent closing the session.
     mgr.destroySession(sessionId)
 
     assert.ok(!existsSync(wtPath), 'worktree still absent after destroySession')
@@ -868,7 +1029,7 @@ describe('SessionManager isolation derivation (#2475)', () => {
 
   // audit P1-7 (#5859): the boot-time orphan sweep, exercised through restoreState.
   describe('orphan worktree boot sweep (sweepOrphanWorktrees)', () => {
-    it('sweeps a genuinely-orphaned clean worktree dir but keeps live sessions', () => {
+    it('keeps clean orphans without writer exit evidence as well as live sessions', () => {
       const mgr = makeManager(gitRepo)
       const liveId = mgr.createSession({ cwd: gitRepo, worktree: true })
       const liveWt = mgr.getSession(liveId).worktreePath
@@ -884,7 +1045,7 @@ describe('SessionManager isolation derivation (#2475)', () => {
       mgr2.restoreState()
 
       assert.ok(existsSync(liveWt), 'live session worktree preserved')
-      assert.equal(existsSync(orphanWt), false, 'orphaned worktree swept')
+      assert.equal(existsSync(orphanWt), true, 'a missing session is insufficient to prove writer exit')
       mgr2.destroyAll()
     })
 

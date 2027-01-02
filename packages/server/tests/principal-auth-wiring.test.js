@@ -43,7 +43,7 @@ describe('principal over a real socket', () => {
 
   /** Boot a server over a temp principal store with a fake clock and injectable timers. */
   async function boot({ ttlMs, principals } = {}) {
-    const fixture = tempPrincipalDir()
+    const fixture = tempPrincipalDir({ audit: true })
     cleanups.push(fixture.cleanup)
     const clock = fakeClock()
     const store = testPrincipalStore(fixture.path, { now: clock.now })
@@ -107,7 +107,7 @@ describe('principal over a real socket', () => {
       const hints = [{ 'x-forwarded-for': '203.0.113.9' }, { 'cf-connecting-ip': '203.0.113.9' }, { 'cf-ray': 'abc' }, { 'x-real-ip': '1.2.3.4' }, { forwarded: 'for=1.2.3.4' }, { 'x-forwarded-proto': 'https' }]
       let cases = 0
       for (const headers of hints) {
-        server._authFailures.clear()
+        server._authFailures.clear(); server._principalAuthFailures.clear()
         const c = await open(port, { token: tokens[0], headers })
         const fail = await authFail(c)
         cases++
@@ -116,7 +116,7 @@ describe('principal over a real socket', () => {
         assert.equal(c.messages.some((m) => m.type === 'auth_ok'), false)
       }
       assert.ok(cases === hints.length && cases > 0)
-      server._authFailures.clear()
+      server._authFailures.clear(); server._principalAuthFailures.clear()
       const plain = await open(port, { token: tokens[0] })
       await authOk(plain)
     })
@@ -131,7 +131,7 @@ describe('principal over a real socket', () => {
       c.sendAuth()
       assert.deepEqual(await authFail(c), { type: 'auth_fail', reason: 'invalid_token' })
       // positive control: the same flow without the late hint authenticates
-      server._authFailures.clear()
+      server._authFailures.clear(); server._principalAuthFailures.clear()
       const ok = await open(port, { token: tokens[0] })
       await authOk(ok)
     })
@@ -160,7 +160,7 @@ describe('principal over a real socket', () => {
       const frames = []
       let cases = 0
       const attempt = async (token, headers) => {
-        server._authFailures.clear()
+        server._authFailures.clear(); server._principalAuthFailures.clear()
         const c = await open(port, { token, headers })
         const fail = await authFail(c)
         await c.waitClosed()
@@ -179,23 +179,21 @@ describe('principal over a real socket', () => {
       assert.equal(frames[0], JSON.stringify({ type: 'auth_fail', reason: 'invalid_token' }))
     })
 
-    it('a principal failure shares the exponential-backoff bucket with every other auth failure', async () => {
+    it('principal failures and owner failures use independent backoff buckets', async () => {
       const { port, tokens } = await boot()
-      server._authFailures.clear()
       const bad = await open(port, { token: 'nope' })
       assert.equal((await authFail(bad)).reason, 'invalid_token')
-      // the very next attempt from this address is rate limited, even with a valid principal token
-      const next = await open(port, { token: tokens[0] })
-      assert.deepEqual(await authFail(next), { type: 'auth_fail', reason: 'rate_limited' })
-      // and a failed principal-token attempt (wrong peer) arms the same bucket. The hint is
-      // added to the RETAINED request so the rate-limit identity stays this address.
+      const principal = await open(port, { token: tokens[0] })
+      await authOk(principal)
+      const owner = await open(port, { token: PRIMARY })
+      assert.equal((await authFail(owner)).reason, 'rate_limited')
       server._authFailures.clear()
       const hinted = await open(port, { token: tokens[0], auth: false })
       hinted.record()._upgradeReq.headers['cf-ray'] = 'late-hint'
       hinted.sendAuth()
       assert.equal((await authFail(hinted)).reason, 'invalid_token')
       const after = await open(port, { token: PRIMARY })
-      assert.equal((await authFail(after)).reason, 'rate_limited')
+      await authOk(after)
     })
 
     it('a principal success does not reset the shared backoff bucket; a primary success still does', async () => {
@@ -227,7 +225,7 @@ describe('principal over a real socket', () => {
       assert.equal(validates, 0)
       assert.equal(reads, 0)
       // positive control: a loopback peer does reach the store
-      server._authFailures.clear()
+      server._authFailures.clear(); server._principalAuthFailures.clear()
       const ok = await open(port, { token: tokens[0] })
       await authOk(ok)
       assert.ok(validates > 0 && reads > 0)
@@ -477,7 +475,7 @@ describe('principal over a real socket', () => {
       // and through the keepalive sweep
       store._readSecret = readTrustedSecretFile
       store.refresh()
-      server._authFailures.clear()
+      server._authFailures.clear(); server._principalAuthFailures.clear()
       const b = await open(port, { token: tokens[0] })
       await authOk(b)
       store._readSecret = () => { throw Object.assign(new Error('EIO'), { code: 'EIO' }) }
@@ -552,7 +550,7 @@ describe('principal over a real socket', () => {
       const { port, tokens, store } = await boot({ principals: [{}, { principalId: 'pr-2', label: 'other' }] })
       const a = await open(port, { token: tokens[0] })
       await authOk(a)
-      server._authFailures.clear()
+      server._authFailures.clear(); server._principalAuthFailures.clear()
       const b = await open(port, { token: tokens[1] })
       await authOk(b)
       store.revoke({ principalId: 'pr-1' })
@@ -571,7 +569,7 @@ describe('principal over a real socket', () => {
     }
 
     it('list on a fresh install reports an empty, healthy store', async () => {
-      const fixture = tempPrincipalDir()
+      const fixture = tempPrincipalDir({ audit: true })
       cleanups.push(fixture.cleanup)
       const { manager } = createMockSessionManager(SESSIONS)
       const store = testPrincipalStore(fixture.path)
@@ -613,7 +611,7 @@ describe('principal over a real socket', () => {
       const { port, tokens, store, fixture } = await boot()
       const principalConn = await open(port, { token: tokens[0] })
       await authOk(principalConn)
-      server._authFailures.clear()
+      server._authFailures.clear(); server._principalAuthFailures.clear()
       const admin = await open(port, { token: PRIMARY })
       await authOk(admin)
       const events = []
@@ -636,7 +634,7 @@ describe('principal over a real socket', () => {
       assert.deepEqual(principalConn.messages.filter((m) => m.type !== 'auth_ok'), [{ type: 'credential_invalidated', reason: 'revoked' }])
       assert.equal(admin.closed, false, 'the requester is not cut')
       // after a revoke the token no longer authenticates
-      server._authFailures.clear()
+      server._authFailures.clear(); server._principalAuthFailures.clear()
       const again = await open(port, { token: tokens[0] })
       assert.deepEqual(await authFail(again), { type: 'auth_fail', reason: 'invalid_token' })
     })
@@ -656,7 +654,7 @@ describe('principal over a real socket', () => {
       const { port, tokens, store } = await boot()
       const pc = await open(port, { token: tokens[0] })
       await authOk(pc)
-      server._authFailures.clear()
+      server._authFailures.clear(); server._principalAuthFailures.clear()
       const admin = await open(port, { token: PRIMARY })
       await authOk(admin)
       store._writeDurable = () => { throw Object.assign(new Error('disk full'), { code: 'ENOSPC' }) }

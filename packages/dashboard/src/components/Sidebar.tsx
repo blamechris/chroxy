@@ -4,9 +4,10 @@
  * Shows repos with active/resumable sessions, filter, status footer.
  * Collapsible with Cmd+B toggle.
  */
-import { useState, useCallback, useRef, useMemo, useEffect } from 'react'
+import { useState, useCallback, useRef, useMemo, useEffect, useReducer } from 'react'
+import { useExpiryTick } from '../hooks/useExpiryTick'
 import type { ConversationSummary, CumulativeUsage, McpServer, SessionInfo, SessionVisualStatus, SessionRole, ChatActivityState } from '@chroxy/store-core'
-import { formatSessionCostBadge, formatCostBreakdown, getProviderInfo, SESSION_STARTING_REASON, SESSION_STARTING_TEXT } from '@chroxy/store-core'
+import { createNeedsYouSelector, formatSessionCostBadge, formatCostBreakdown, getProviderInfo, SESSION_STARTING_REASON, SESSION_STARTING_TEXT, subscribeReplayWindows } from '@chroxy/store-core'
 import type { BillingClass } from '@chroxy/store-core'
 import type { DeclaredStatus } from '@chroxy/protocol'
 import { DeclaredStatusDot } from './DeclaredStatusDot'
@@ -199,6 +200,27 @@ function abbreviateTunnel(url: string): string {
 // #6820 — stable empty array so the active-session MCP selector's fallback keeps
 // a referentially-stable identity across renders (avoids render loops).
 const EMPTY_MCP_SERVERS: McpServer[] = []
+
+function NeedsYou({ activeSessionId, onSessionClick }: Pick<SidebarProps, 'activeSessionId' | 'onSessionClick'>) {
+  const [select] = useState(createNeedsYouSelector)
+  const [, refresh] = useReducer(n => n + 1, 0)
+  useEffect(() => subscribeReplayWindows(refresh), [])
+  const { rows, nextChangeAt } = useConnectionStore(s => select(s))
+  useExpiryTick(nextChangeAt)
+  if (!rows.length) return null
+  return (
+    <nav className="sidebar-needs-you" aria-label="Needs you">
+      <div className="sidebar-projects-header" aria-live="polite">Needs you ({rows.length})</div>
+      {rows.map(({ sessionId, name, reason }) => (
+        <button key={sessionId} type="button" aria-label={`Open ${name}, ${reason}`} aria-current={sessionId === activeSessionId ? 'true' : undefined}
+          onClick={() => onSessionClick(sessionId)}>
+          <span>{name}</span>
+          <span>{reason}</span>
+        </button>
+      ))}
+    </nav>
+  )
+}
 
 export function Sidebar({
   repos,
@@ -876,6 +898,7 @@ export function Sidebar({
               list and footer under the sidebar's overflow:hidden. The filter,
               search and footer stay pinned outside it. */}
           <div className="sidebar-scroll" data-testid="sidebar-scroll" ref={scrollRef}>
+            <NeedsYou activeSessionId={activeSessionId} onSessionClick={onSessionClick} />
             {/* #5183 — Projects/explorer header. Surfaces the daemon Running
                 state (reusing the same `serverStatus` signal the footer uses)
                 at the top of the left explorer where the user looks first,

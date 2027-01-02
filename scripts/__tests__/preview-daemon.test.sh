@@ -43,7 +43,7 @@ PD="$REPO_ROOT/scripts/preview-daemon.sh"
 # Every case below must run. Without this, a harness whose cases stop executing
 # prints "passed: 0  failed: 0" and exits 0 — "all cases passed" and "no case
 # executed" are the same observable outcome (#7653). Asserted EQUAL, not -ge.
-EXPECTED_CASES=357
+EXPECTED_CASES=364
 
 PASS=0
 FAIL=0
@@ -155,6 +155,17 @@ trap cleanup EXIT
 trap 'exit 143' TERM
 trap 'exit 130' INT
 trap 'exit 129' HUP
+
+# The probe accompanies the injected entry point, just as it does in a bundle.
+cp "$REPO_ROOT/packages/server/src/state-keeper.js" "$WORK/stubs/state-keeper.js"
+
+copy_runtime_driver() {
+  local target="$1/packages/server/src"
+  mkdir -p "$target/utils"
+  cp "$REPO_ROOT/packages/server/src/runtime-preflight.js" "$REPO_ROOT/packages/server/src/node-runtime-range.js" "$target/"
+  cp "$REPO_ROOT/packages/server/src/utils/is-entry-point.js" "$target/utils/"
+  printf '%s\n' '{"type":"module"}' >"$1/packages/server/package.json"
+}
 
 # --- the stub daemon -------------------------------------------------------
 make_stub() { # <mode> -> path
@@ -476,6 +487,59 @@ restart_refused() {
   if [ "$rc" -eq 2 ] && [ "$before" = "$after" ] && [ ! -s "$WORK/refuse.out" ]; then pass "$label";
   else fail "$label" "rc=$rc $(cat "$WORK/refuse.err")"; fi
 }
+# Keep the interpreter path fixed so no neighbouring path guard can mask this.
+mkdir "$WORK/old-node"
+REAL_NODE="$(command -v node)"
+# Exercise the real guard with hostile caller options and a symlinked CLI.
+sed -n '/^check_runtime() {$/,/^}$/p' "$PD" >"$WORK/check-runtime.sh"
+ln -s "$STUB_OK" "$WORK/linked-cli.js"
+if ( ROOT="$REPO_ROOT"; NODE_BIN="$(dirname "$(command -v node)")"; export NODE_OPTIONS='--require /missing/caller.cjs'; source "$WORK/check-runtime.sh"; check_runtime "$STUB_OK" ) >"$WORK/check.out" 2>&1; then
+  pass "runtime driver clears caller NODE_OPTIONS"
+else fail "runtime driver clears caller NODE_OPTIONS" "$(cat "$WORK/check.out")"; fi
+if ( ROOT="$REPO_ROOT"; NODE_BIN="$(dirname "$(command -v node)")"; source "$WORK/check-runtime.sh"; check_runtime "$WORK/linked-cli.js" ) >"$WORK/check.out" 2>&1; then
+  pass "runtime guard finds keeper beside canonical CLI"
+else fail "runtime guard finds keeper beside canonical CLI" "$(cat "$WORK/check.out")"; fi
+
+sed -n '/^resolve_node_dir() {$/,/^}$/p' "$PD" | sed "s|/opt/homebrew/opt/node@22/bin|$WORK/resolver-good|" >"$WORK/resolve-node.sh"
+mkdir "$WORK/resolver-old" "$WORK/resolver-good"
+printf '#!/bin/sh\necho v22.12.0\n' >"$WORK/resolver-old/node"
+printf '#!/bin/sh\necho v22.13.0\n' >"$WORK/resolver-good/node"
+chmod +x "$WORK/resolver-old/node" "$WORK/resolver-good/node"
+if [ "$( PATH="$WORK/resolver-old:$PATH"; unset PREVIEW_DAEMON_NODE_DIR; source "$WORK/resolve-node.sh"; resolve_node_dir )" = "$WORK/resolver-good" ]; then pass "node resolver skips out-of-range PATH candidate"; else fail "node resolver skips out-of-range PATH candidate"; fi
+if ( PREVIEW_DAEMON_NODE_DIR="$WORK/no-node"; source "$WORK/resolve-node.sh"; resolve_node_dir ) >"$WORK/resolve.out" 2>"$WORK/resolve.err"; then fail "node resolver names an empty explicit directory"; else grep -q "$WORK/no-node/node" "$WORK/resolve.err" && pass "node resolver names an empty explicit directory" || fail "node resolver names an empty explicit directory"; fi
+
+printf '%s\n' v22.13.0 >"$WORK/runtime-version"
+cat >"$WORK/old-node/node" <<SH
+#!/usr/bin/env bash
+if [ "\${1:-}" = --version ]; then read -r version <"$WORK/runtime-version"; printf '%s\\n' "\$version"; exit 0; fi
+exec "$REAL_NODE" "\$@"
+SH
+chmod +x "$WORK/old-node/node"
+OUT="$(PREVIEW_DAEMON_NODE_DIR="$WORK/old-node" pd start 2>"$WORK/runtime.err")"; RC=$?
+RUNTIME_SMOKE="$(sed -n 's/^SMOKE=//p' <<<"$OUT")"
+if [ "$RC" -ne 0 ] || [ -z "$RUNTIME_SMOKE" ]; then
+  echo "HARNESS BROKEN: runtime fixture did not start: $(cat "$WORK/runtime.err")" >&2
+  exit 1
+fi
+RUNTIME_PID="$(json "$RUNTIME_SMOKE/preview.json" pid)"
+RUNTIME_BEFORE="$(snapshot_preview "$RUNTIME_SMOKE")"
+printf '%s\n' v22.12.0 >"$WORK/runtime-version"
+PREVIEW_DAEMON_NODE_DIR="$WORK/old-node" pd restart "$RUNTIME_SMOKE" >"$WORK/runtime.out" 2>"$WORK/runtime.err"; RC=$?
+RUNTIME_AFTER="$(snapshot_preview "$RUNTIME_SMOKE")"
+if [ "$RC" -eq 1 ] && [ "$RUNTIME_BEFORE" = "$RUNTIME_AFTER" ] && kill -0 "$RUNTIME_PID" 2>/dev/null; then
+  pass "unsupported replacement runtime refuses restart without stopping or writing"
+else fail "unsupported replacement runtime refuses restart without stopping or writing" "rc=$RC $(cat "$WORK/runtime.err")"; fi
+grep -q '22.13' "$WORK/runtime.err" && [ ! -s "$WORK/runtime.out" ] \
+  && pass "runtime refusal reports the required range without start output" \
+  || fail "runtime refusal reports the required range without start output"
+BEFORE="$(count_smoke_dirs)"
+PREVIEW_DAEMON_NODE_DIR="$WORK/old-node" pd start >"$WORK/runtime.out" 2>"$WORK/runtime.err"; RC=$?
+[ "$RC" -eq 1 ] && [ "$BEFORE" = "$(count_smoke_dirs)" ] \
+  && pass "unsupported replacement runtime refuses a fresh start before preview creation" \
+  || fail "unsupported replacement runtime refuses a fresh start before preview creation" "rc=$RC"
+printf '%s\n' v22.13.0 >"$WORK/runtime-version"
+PREVIEW_DAEMON_NODE_DIR="$WORK/old-node" pd clean "$RUNTIME_SMOKE" >/dev/null 2>&1
+
 # Exercise the retained state through the restart path, with a live stub so a
 # refusal proves it occurs before stop. Both recovery generations are checked.
 pd restart "$SMOKE" >/dev/null 2>&1
@@ -1063,6 +1127,7 @@ pd start --expect-head deadbeefdeadbeef >/dev/null 2>"$WORK/eh.err"; RC=$?
 # repo, so they do not depend on whether this working tree happens to be clean.
 EH="$WORK/ehrepo"
 mkdir -p "$EH/scripts" && cp "$PD" "$EH/scripts/preview-daemon.sh" && echo base >"$EH/tracked.txt"
+copy_runtime_driver "$EH"
 ( cd "$EH" && git init -q . && git add . \
   && git -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -q --no-verify -m base ) >/dev/null 2>&1
 EH_HEAD="$(git -C "$EH" rev-parse HEAD)"
@@ -1309,6 +1374,7 @@ OUT="$(pd start 2>/dev/null)"; SP="$(printf '%s\n' "$OUT" | sed -n 's/^SMOKE=//p
 
 # A checkout without the fixture: run a copy of the script from a tree that lacks it.
 NOFIX="$WORK/nofix"; mkdir -p "$NOFIX/scripts"; cp "$PD" "$NOFIX/scripts/preview-daemon.sh"
+copy_runtime_driver "$NOFIX"
 BEFORE="$(count_smoke_dirs)"
 env HOME="$HOME_T" PREVIEW_DAEMON_SKIP_BUILD=1 PREVIEW_DAEMON_CLI="$STUB_OK" bash "$NOFIX/scripts/preview-daemon.sh" start --stub-acp </dev/null >/dev/null 2>"$WORK/acp.err"; RC=$?
 [ "$RC" -eq 2 ] && grep -q "fixture not found" "$WORK/acp.err" && [ "$(count_smoke_dirs)" = "$BEFORE" ] \

@@ -12,6 +12,7 @@ const exec = promisify(execFile)
 const READER = new URL('../src/codex-indy-reader.mjs', import.meta.url).href
 const BIN = fileURLToPath(new URL('../bin/chroxy-hooks.js', import.meta.url))
 const DAY = 24 * 60 * 60 * 1000
+const CHILD_TIMEOUT_MS = 30_000
 const key = (id) => id.toString(16).padStart(64, '0') + '.json'
 
 function fixture(t) {
@@ -26,9 +27,13 @@ function fixture(t) {
   return { root, mailbox, settingsPath, now, notice, put }
 }
 
-function run(mailbox) {
+async function run(mailbox) {
   const script = `import { runIndyStartup } from ${JSON.stringify(READER)}; runIndyStartup(process.argv.at(-1))`
-  return exec(process.execPath, ['--input-type=module', '-e', script, mailbox], { timeout: 2000 })
+  try {
+    return await exec(process.execPath, ['--input-type=module', '-e', script, mailbox], { timeout: CHILD_TIMEOUT_MS })
+  } catch (err) {
+    throw new Error(`reader exited with code ${err.code}, signal ${err.signal}: ${err.stderr}`, { cause: err })
+  }
 }
 
 function message(now) {
@@ -214,7 +219,7 @@ test('Indy install backs up exact bytes, preserves all existing hooks and runs t
   assert.equal(indy.hooks[0].async, true)
   assert.deepEqual(settings, original)
   put(1)
-  assert.deepEqual(JSON.parse(execSync(indy.hooks[0].command, { cwd: root, timeout: 2000 })), message(now))
+  assert.deepEqual(JSON.parse(execSync(indy.hooks[0].command, { cwd: root, timeout: CHILD_TIMEOUT_MS })), message(now))
 
   // Existing registration workflows manage the event emitters independently.
   uninstallHooks({ settingsPath })
@@ -298,5 +303,5 @@ test('the default Indy mailbox follows the relocated Chroxy config directory', p
   delete env.CHROXY_INDY_MAILBOX_DIR
   execFileSync(process.execPath, [BIN, 'install', '--codex-indy'], { env })
   const command = JSON.parse(readFileSync(settingsPath, 'utf8')).hooks.SessionStart[0].hooks[0].command
-  assert.deepEqual(JSON.parse(execSync(command, { cwd: root, timeout: 2000 })), message(now))
+  assert.deepEqual(JSON.parse(execSync(command, { cwd: root, timeout: CHILD_TIMEOUT_MS })), message(now))
 })

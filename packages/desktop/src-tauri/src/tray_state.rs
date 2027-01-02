@@ -21,6 +21,7 @@ use std::time::Duration;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuState {
     Running,
+    Unresponsive,
     Stopped,
     Restarting,
 }
@@ -150,6 +151,7 @@ pub fn tray_plan(state: MenuState, port: PortState) -> TrayPlan {
     };
     match (state, port) {
         (MenuState::Running, _) => plan("Server running", false, true, true, true),
+        (MenuState::Unresponsive, _) => plan("Server not responding (process still running)", false, true, true, false),
         (MenuState::Restarting, _) => plan("Server restarting…", false, false, false, false),
         (MenuState::Stopped, PortState::Free) => plan("Server stopped", true, false, false, false),
         (MenuState::Stopped, PortState::Chroxy(p)) => TrayPlan {
@@ -1095,6 +1097,17 @@ fn tcp_connects(port: u16, timeout: Duration) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn unresponsive_owned_child_keeps_stop_and_restart_available() {
+        for port in [PortState::Free, PortState::Chroxy(8765), PortState::Foreign(8765)] {
+            let plan = tray_plan(MenuState::Unresponsive, port);
+            assert_eq!(plan.status_label, "Server not responding (process still running)");
+            assert!(!plan.start && plan.stop && plan.restart);
+            assert!(!plan.dashboard && !plan.console && !plan.show_qr);
+            assert_eq!(external_port(MenuState::Unresponsive, port), None);
+        }
+    }
+
     use super::*;
     use std::io::Write;
     use std::net::TcpListener;

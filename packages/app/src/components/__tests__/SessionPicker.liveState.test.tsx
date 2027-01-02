@@ -8,7 +8,9 @@
  */
 import React, { Profiler } from 'react';
 import renderer, { act, type ReactTestRenderer } from 'react-test-renderer';
-import { TouchableOpacity } from 'react-native';
+import { Alert, TouchableOpacity } from 'react-native';
+
+jest.mock('../../utils/haptics', () => ({ hapticMedium: jest.fn() }));
 
 jest.mock('../../store/connection', () => {
   const { create } = jest.requireActual('zustand');
@@ -97,6 +99,38 @@ beforeEach(() => {
 afterEach(() => {
   act(() => tree.unmount());
   jest.useRealTimers();
+});
+
+it.each([false, true])('confirms deleting an Ollama session across devices (worktree=%s) (#10416)', (worktree) => {
+  const destroySession = jest.fn();
+  act(() => {
+    store.setState({
+      sessions: [sess('s1'), { ...sess('s2'), provider: 'ollama', worktree }],
+      destroySession,
+    });
+  });
+  const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => {});
+  try {
+    act(() => { tab('s2').props.onLongPress(); });
+    const menu = alert.mock.calls[0]![2]!;
+    act(() => { menu.find(button => button.text === 'Delete')!.onPress!(); });
+    const [title, message, buttons] = alert.mock.calls[1]!;
+    expect(title).toBe('Delete Session');
+    expect(message).toBe('Delete "Name s2"? This will end the session on all connected devices.' +
+      (worktree
+        ? '\n\nClosing can remove the working folder, including saved files. Before closing, copy any files you want to keep to a location outside that folder.'
+        : ''));
+
+    const cancel = buttons!.find(button => button.text === 'Cancel')!;
+    expect(cancel.style).toBe('cancel');
+    act(() => { cancel.onPress?.(); });
+    expect(destroySession).not.toHaveBeenCalled();
+
+    act(() => { buttons!.find(button => button.text === 'Delete')!.onPress!(); });
+    expect(destroySession.mock.calls).toEqual([['s2']]);
+  } finally {
+    alert.mockRestore();
+  }
 });
 
 describe('tab strip live state (#9925)', () => {

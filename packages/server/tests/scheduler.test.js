@@ -691,6 +691,7 @@ describe('#6865 SchedulerEngine', () => {
       assert.equal(opts.provider, 'claude-sdk')
       assert.equal(opts.model, 'sonnet')
       assert.equal(opts.metadata.scheduledTaskId, task.id)
+      assert.equal(opts.nameOrigin, 'default')
       assert.equal(store.get(task.id).lastRun.status, 'success')
     })
 
@@ -1086,6 +1087,8 @@ describe('#6865 SchedulerEngine', () => {
       clock = 61_000
       await timers.tick()
       assert.equal(sm.created.length, 1)
+      assert.equal(sm.created[0].opts.nameOrigin, 'declared')
+      assert.equal(sm.created[0].opts.name, 'nightly')
       assert.equal(sm.created[0].opts.model, 'opus-4-6')
       assert.equal(sm.created[0].opts.modelSource, 'replay', 'a persisted model is a replay, never an explicit request')
       sm.sessions.clear()

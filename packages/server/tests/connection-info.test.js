@@ -1,6 +1,6 @@
 import { describe, it, after } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync } from 'fs'
+import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync, renameSync } from 'fs'
 import { probePidLiveness } from '../src/utils/pid-liveness.js'
 import { join } from 'path'
 import { tmpdir } from 'os'
@@ -76,18 +76,18 @@ describe('connection-info', () => {
 
   it('removeConnectionInfo() removes the file', () => {
     cleanup()
-    writeConnectionInfo({ wsUrl: 'wss://remove-test.com' })
+    writeConnectionInfo({ wsUrl: 'wss://remove-test.com', pid: process.pid })
     const filePath = getConnectionInfoPath()
     assert.ok(existsSync(filePath), 'file should exist before removal')
 
-    removeConnectionInfo()
+    removeConnectionInfo(process.pid)
     assert.ok(!existsSync(filePath), 'file should not exist after removal')
   })
 
   it('removeConnectionInfo() does not throw when file does not exist', () => {
     cleanup()
     // Should not throw
-    removeConnectionInfo()
+    removeConnectionInfo(process.pid)
   })
 
   it('round-trip: write then read preserves all fields', () => {
@@ -139,6 +139,20 @@ describe('connection-info', () => {
       writeConnectionInfo(record())
       assert.equal(readConnectionInfo({ probePidLiveness: probeWith(() => { throw errno('ESRCH') }) }), null)
       assert.equal(existsSync(getConnectionInfoPath()), false, 'a proven-dead record is removed')
+      cleanup()
+    })
+
+    it('preserves a replacement with the same PID during a dead-PID probe', () => {
+      cleanup()
+      writeConnectionInfo(record())
+      const replacement = join(testDir, 'replacement.json')
+      const raw = JSON.stringify(record({ apiToken: 'replacement-test-token' }))
+      assert.equal(readConnectionInfo({ probePidLiveness: () => {
+        writeFileSync(replacement, raw)
+        renameSync(replacement, getConnectionInfoPath())
+        return 'dead'
+      } }), null)
+      assert.equal(readFileSync(getConnectionInfoPath(), 'utf8'), raw)
       cleanup()
     })
 

@@ -6,6 +6,7 @@ import { join } from 'path'
 import { configDir } from './shared.js'
 import { isWindows } from '../platform.js'
 import { isGitShaRef } from '../utils/argv-safety.js'
+import { readBoundedJson } from '../utils/small-file.js'
 
 const SERVER_SRC_PATHSPEC = 'packages/server/src/'
 
@@ -142,6 +143,18 @@ export function registerDeployCommand(program) {
           return
         }
 
+        const protocol = execFileSync('git', ['ls-tree', '--full-tree', '--name-only', 'HEAD', '--', 'packages/server/state-lock-protocol'], { encoding: 'utf-8' }).trim()
+        if (protocol) {
+          const connection = readBoundedJson(join(configDir(), 'connection.json'))
+          const pid = existsSync(PID_FILE) ? Number(readFileSync(PID_FILE, 'utf-8').trim()) : NaN
+          if (connection.state !== 'ok' || connection.value.supervisorRollbackFloor !== 1 ||
+              !Number.isSafeInteger(pid) || pid <= 0 || connection.value.pid !== pid) {
+            console.error('This update needs a full restart. Stop Chroxy and start it again instead of using `chroxy deploy`.')
+            process.exitCode = 1
+            return
+          }
+        }
+
         // 4. Tag known-good commit
         const headHash = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf-8' }).trim()
         const tagName = `known-good-${Date.now()}`
@@ -191,7 +204,8 @@ export function registerDeployCommand(program) {
 
         console.log(`[deploy] Signaling supervisor (pid ${supervisorPid}) to restart...`)
         process.kill(supervisorPid, 'SIGUSR2')
-        console.log('[deploy] Deploy signal sent. Server will restart momentarily.\n')
+        console.log('[deploy] Deploy restart requested.')
+        console.log('The supervisor checks the Node.js runtime before it restarts; if it refuses, the reason is in its log.\n')
 
       } finally {
         if (lockAcquired) {

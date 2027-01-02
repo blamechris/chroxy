@@ -5,6 +5,7 @@
  * - server_ready:      { port, token, url }  — server is running
  * - server_stopped:    (no payload)           — server was stopped by user
  * - server_restarting: { attempt, max_attempts, backoff_secs } — auto-restart in progress
+ * - server_notice:     string                 — operation refused; connection preserved
  * - server_error:      { message }            — server hit an error
  *
  * Only active when running inside Tauri (detected via shared isTauri utility).
@@ -74,6 +75,13 @@ export function useTauriEvents() {
     unlisteners.push(
       listen<ServerRestartingPayload>('server_restarting', () => {
         useConnectionStore.setState({ connectionPhase: 'server_restarting' })
+      })
+    )
+
+    // A refused operation can leave the current server and connection intact.
+    unlisteners.push(
+      listen<string>('server_notice', (event) => {
+        useConnectionStore.getState().addInfoNotification(event.payload)
       })
     )
 
