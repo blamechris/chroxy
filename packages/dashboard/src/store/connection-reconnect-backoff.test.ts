@@ -491,6 +491,7 @@ const ALL_SESSION_STATE_KEYS = {
   // #9069: locally-cleared follow-ups awaiting the server's interrupted dequeue.
   interruptedQueued: true,
   // Dashboard-only fields (packages/dashboard/src/store/types.ts)
+  tabIdleCheck: true,
   terminalRawBuffer: true,
   terminalSize: true,
   selectedFilePath: true,
@@ -547,6 +548,7 @@ function dirtyValueFor(key: string, defaultValue: unknown): unknown {
  * null/undefined branch rather than going uncovered.
  */
 const OPTIONAL_FIELD_SEEDS: Partial<Record<keyof SessionState, unknown>> = {
+  tabIdleCheck: {},
   terminalSize: { cols: 0, rows: 0 },
   sessionRules: [],
   persistentRules: [],
@@ -594,8 +596,25 @@ describe('a skill-toggle refusal note does not outlive the connection (#9826)', 
   })
 })
 
+it.each(['socket close', 'disconnect'])('%s retires pending and confirmed background tab checks (#10421)', async path => {
+  const ws = await openConnected()
+  const session = (confirmed: boolean): SessionState => ({
+    ...createEmptySessionState(), streamingMessageId: 'm',
+    tabIdleCheck: { requestId: 'tab-idle-1', streamId: 'm', createdAt: 1, attempt: 1, phase: confirmed ? 'confirmed' : 'checking' },
+  })
+  useConnectionStore.setState({
+    activeSessionId: 'a', sessionStates: { a: createEmptySessionState(), b: session(false), c: session(true) },
+  })
+  if (path === 'socket close') ws.onclose?.({ code: 1006 })
+  else useConnectionStore.getState().disconnect()
+  await vi.advanceTimersByTimeAsync(0)
+  const { b, c } = useConnectionStore.getState().sessionStates
+  expect(b!.tabIdleCheck).toBeUndefined()
+  expect(c!.tabIdleCheck).toBeUndefined()
+})
+
 describe('reverse-direction parity guard: onclose sweeps nothing OUTSIDE the canonical list (#8147)', () => {
-  it('changes exactly TRANSIENT_SESSION_SWEEP_FIELDS plus the documented pendingEvaluatorClarify/pendingTrustGrants/refusedSkillToggles exceptions — no more, no fewer', async () => {
+  it('changes exactly TRANSIENT_SESSION_SWEEP_FIELDS plus the documented dashboard exceptions — no more, no fewer', async () => {
     const ws = await openConnected()
 
     const dirty = buildFullyDirtySessionState()
@@ -620,16 +639,13 @@ describe('reverse-direction parity guard: onclose sweeps nothing OUTSIDE the can
     // forward-direction guards elsewhere in this file, not by this one.
     const changed = allFieldNames.filter((key) => after[key] !== dirty[key])
 
-    // `pendingEvaluatorClarify` (#3188) and `pendingTrustGrants` (#3605/#3588)
-    // are the two documented, deliberate exceptions: the first is dashboard-only
-    // and explained in utils.ts's TRANSIENT_SESSION_SWEEP_FIELDS doc comment;
-    // the second is cleared by `clearAllSessionPendingTrustGrants`, a sibling
-    // onclose cleanup unrelated to the transient-state sweep this issue is
-    // about, that happens to run inside the same handler. Any OTHER field
+    // pendingEvaluatorClarify and tabIdleCheck belong to this dashboard connection.
+    // clearAllSessionPendingTrustGrants also clears pendingTrustGrants and
+    // refusedSkillToggles in the same onclose handler. Any OTHER field
     // showing up here — listed or not — is exactly the #8147 mutant shape: an
     // extra clear nothing catches.
     expect(changed.sort()).toEqual(
-      [...TRANSIENT_SESSION_SWEEP_FIELDS, 'pendingEvaluatorClarify', 'pendingTrustGrants', 'refusedSkillToggles'].sort(),
+      [...TRANSIENT_SESSION_SWEEP_FIELDS, 'pendingEvaluatorClarify', 'tabIdleCheck', 'pendingTrustGrants', 'refusedSkillToggles'].sort(),
     )
   })
 })

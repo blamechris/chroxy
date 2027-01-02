@@ -5119,19 +5119,30 @@ function noteLiveTurn(id: string): void {
   }
 }
 
-function checkBackgroundStream(socket: WebSocket, id: string): void {
+function checkBackgroundStreams(socket: WebSocket, ids: string[]): void {
   const state = getStore().getState();
-  const session = state.sessionStates[id];
-  const streamId = session?.streamingMessageId;
-  if (!streamId || streamId === 'pending' || !session.isIdle || !state.activeSessionId || id === state.activeSessionId ||
-      socket !== state.socket || socket.readyState !== WebSocket.OPEN || isSessionReplaying(id) ||
-      state.serverCapabilities?.sessionRosterRequestIdV1 !== true ||
-      (session.tabIdleCheck?.streamId === streamId && session.tabIdleCheck.attempt === connectionAttemptId)) return;
-  const createdAt = state.sessions.find(row => row.sessionId === id)?.createdAt;
-  if (typeof createdAt !== 'number' || !Number.isFinite(createdAt)) return;
-  const requestId = nextMessageId(TAB_IDLE_PREFIX);
-  if (wsSend(socket, { type: 'list_sessions', requestId })) {
-    updateSession(id, () => ({ tabIdleCheck: { streamId, requestId, createdAt, attempt: connectionAttemptId, confirmed: false } }));
+  if (!state.activeSessionId || state.serverCapabilities?.sessionRosterRequestIdV1 !== true ||
+      !socket || socket !== state.socket || socket.readyState !== WebSocket.OPEN) return;
+  // One roster query covers every conflicting row in the same broadcast.
+  let requestId: string | undefined;
+  for (const id of ids) {
+    const session = state.sessionStates[id];
+    const streamId = session?.streamingMessageId;
+    if (!streamId || streamId === 'pending' || !session.isIdle || id === state.activeSessionId || isSessionReplaying(id)) continue;
+    const createdAt = state.sessions.find(row => row.sessionId === id)?.createdAt;
+    if (typeof createdAt !== 'number' || !Number.isFinite(createdAt)) continue;
+    const prior = session.tabIdleCheck;
+    const retry = prior?.streamId === streamId && prior.attempt === connectionAttemptId;
+    // Only a busy first answer permits one more check on a subsequent idle signal.
+    if (retry && (prior.phase !== 'busy' || prior.createdAt !== createdAt)) continue;
+    if (!requestId) {
+      requestId = nextMessageId(TAB_IDLE_PREFIX);
+      if (!wsSend(socket, { type: 'list_sessions', requestId })) return;
+    }
+    const tabIdleCheck: SessionState['tabIdleCheck'] = {
+      streamId, requestId, createdAt, attempt: connectionAttemptId, phase: retry ? 'rechecking' : 'checking',
+    };
+    updateSession(id, () => ({ tabIdleCheck }));
   }
 }
 
@@ -5140,13 +5151,14 @@ function confirmBackgroundIdle(socket: WebSocket, requestId: string, rows: unkno
   if (socket !== state.socket || !Array.isArray(rows)) return;
   for (const [id, session] of Object.entries(state.sessionStates)) {
     const check = session.tabIdleCheck;
-    if (!check || check.requestId !== requestId || check.confirmed || check.attempt !== connectionAttemptId) continue;
+    if (!check || check.requestId !== requestId || check.attempt !== connectionAttemptId ||
+        (check.phase !== 'checking' && check.phase !== 'rechecking')) continue;
     const row = rows.find(r => r?.sessionId === id);
-    const idle = row?.isBusy === false && row.createdAt === check.createdAt &&
-      id !== state.activeSessionId && session.streamingMessageId === check.streamId &&
-      session.isIdle && !isSessionReplaying(id);
-    updateSession(id, () => ({ tabIdleCheck: idle ? { ...check, confirmed: true } : undefined }));
-    return;
+    const matches = row?.createdAt === check.createdAt && id !== state.activeSessionId &&
+      session.streamingMessageId === check.streamId && session.isIdle && !isSessionReplaying(id);
+    const phase = matches && row.isBusy === false ? 'confirmed'
+      : matches && row.isBusy === true && check.phase === 'checking' ? 'busy' : 'inconclusive';
+    updateSession(id, () => ({ tabIdleCheck: { ...check, phase } }));
   }
 }
 
@@ -5186,7 +5198,7 @@ export function handleMessage(raw: unknown, ctxOverride?: ConnectionContext, enc
     if (ctx?.socket && isWireMessage(raw)) {
       if (raw.type === 'session_activity' && raw.isBusy === false && typeof raw.sessionId === 'string' &&
           raw.replayed !== true && typeof raw.historySeq !== 'number') {
-        checkBackgroundStream(ctx.socket, raw.sessionId);
+        checkBackgroundStreams(ctx.socket, [raw.sessionId]);
       }
       let recovery = inputStatusRecoveries.get(ctx.socket);
       if (!recovery) {
@@ -6119,8 +6131,15 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
         decisionActivity = reconcileSessionDecision(decisionActivity, sid, lifetime, declaredStatusPatches.get(sid));
       }
       if (decisionActivity !== get().activity) set({ activity: decisionActivity });
+      const idleCandidates: string[] = [];
       for (const [sid, desiredIsIdle] of isIdlePatches) {
-        if (!get().sessionStates[sid]) continue;
+        const before = get().sessionStates[sid];
+        if (!before) continue;
+        // Some exits only publish a roster. Repeated idle snapshots alone
+        // cannot start another query unless the first answer was busy.
+        if (desiredIsIdle && before.streamingMessageId && (!before.isIdle || before.tabIdleCheck?.phase === 'busy')) {
+          idleCandidates.push(sid);
+        }
         // #8965 — an idle resync means no turn runs: drop any stream whose end was missed.
         if (desiredIsIdle) noteTurnEnded(sid);
         // #7529 — the short-circuit is on the SHELL, and the FLAT mirror is a
@@ -6162,6 +6181,9 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
           return ss.isIdle === desiredIsIdle && !flatMirrorStale && messages === ss.messages
             ? {} : { isIdle: desiredIsIdle, messages };
         });
+      }
+      if (idleCandidates.length && msg.requestId == null && msg.replayed !== true && typeof msg.historySeq !== 'number') {
+        checkBackgroundStreams(ctx.socket, idleCandidates);
       }
       // Sync conversationId from session list into session states
       for (const [sid, cid] of conversationIdPatches) {

@@ -7101,8 +7101,10 @@ describe('sidebar cost badge: live usage over snapshot (#7801)', () => {
 describe('#10421 background tab status', () => {
   async function withTabs(run: (tabs: {
     frame: (msg: Record<string, unknown>) => void
-    switchTo: (id: string) => void
-    working: () => boolean
+    switchTo: (id: string, acknowledge?: boolean) => void
+    sendInput: () => void
+    rosterIds: () => string[]
+    working: (id?: string) => boolean
     text: () => string[]
     notices: () => string[]
     queries: () => string[]
@@ -7121,10 +7123,10 @@ describe('#10421 background tab status', () => {
     _testMessageHandler.setContext({ url: 'wss://example.invalid', token: '', isReconnect: false, silent: false, socket })
     const frame = (msg: Record<string, unknown>) =>
       _testMessageHandler.handle(msg.type === 'session_list' ? msg : { sessionId: 'A', ...msg })
-    const switchTo = (id: string) => {
+    const switchTo = (id: string, acknowledge = true) => {
       expect(store.getState().switchSession(id)).toBe(true)
       expect(sent[sent.length - 1]).toMatchObject({ type: 'switch_session', sessionId: id })
-      frame({ type: 'session_switched', sessionId: id })
+      if (acknowledge) frame({ type: 'session_switched', sessionId: id })
     }
     const view = render(<App />)
     try {
@@ -7132,11 +7134,17 @@ describe('#10421 background tab status', () => {
       frame({ type: 'session_switched' }) // connect restores A without a switch request
       run({
         frame, switchTo,
-        working: () => {
+        sendInput: () => {
+          expect(store.getState().sendInput('Next task')).toBe('sent')
+          expect(sent[sent.length - 1]).toMatchObject({ type: 'input', sessionId: 'A' })
+          expect(store.getState().sessionStates.A!.streamingMessageId).toBe('m')
+        },
+        rosterIds: () => store.getState().sessions.map(row => row.sessionId),
+        working: (id = 'A') => {
           const { sessions, sessionStates, activeSessionId } = store.getState()
           stateOverrides = { connectionPhase: 'connected', sessions, sessionStates, activeSessionId }
           view.rerender(<App />)
-          const dot = within(screen.getByTestId('session-tab-A')).getByTestId('status-dot')
+          const dot = within(screen.getByTestId(`session-tab-${id}`)).getByTestId('status-dot')
           const busy = dot.classList.contains('status-working')
           expect(dot).toHaveAttribute('aria-label', expect.stringContaining(busy ? 'Session working' : 'Session idle'))
           return busy
@@ -7146,6 +7154,7 @@ describe('#10421 background tab status', () => {
         queries: () => sent.filter(m => m.type === 'list_sessions').map(m => m.requestId),
       })
       expect(sent.some(m => m.type === 'subscribe_sessions')).toBe(false)
+      expect(sent.some(m => m.type === 'request_full_history')).toBe(false)
     } finally {
       view.unmount()
       clearDeltaBuffers()
@@ -7250,6 +7259,89 @@ describe('#10421 background tab status', () => {
       switchTo('B')
       frame(roster(queries()[0]))
       expect(working()).toBe(true)
+    })
+  })
+
+  it.each([false, true])('rechecks once on an idle roster after a busy answer (still busy: %s)', async stillBusy => {
+    await withTabs(({ frame, switchTo, working, queries, text, notices, rosterIds }) => {
+      stream(frame)
+      switchTo('B')
+      frame({ type: 'session_activity', isBusy: false })
+      const [first] = queries()
+      expect(first).toEqual(expect.any(String))
+      frame(roster(first, true))
+      frame(roster('other-request')) // a direct reply is not an idle broadcast
+      expect(queries()).toHaveLength(1)
+      expect(working()).toBe(true)
+      for (let i = 0; i < 5; i++) frame(roster())
+      expect(queries()).toHaveLength(2)
+      const second = queries()[1]
+      expect(second).not.toBe(first)
+      for (const requestId of [first, 'tab-idle-unmatched']) {
+        frame({ type: 'session_list', requestId, sessions: [roster().sessions[0]] })
+        expect(rosterIds()).toEqual(['A', 'B'])
+        expect(working()).toBe(true)
+      }
+      frame(roster(second, stillBusy))
+      for (let i = 0; i < 5; i++) frame(roster())
+      expect(queries()).toHaveLength(2)
+      expect(working()).toBe(stillBusy)
+      expect(text()).toEqual(['part'])
+      expect(notices()).toEqual([])
+    })
+  })
+
+  it('can confirm a busy-to-idle roster transition without a result or idle broadcast', async () => {
+    await withTabs(({ frame, switchTo, working, queries, text, notices }) => {
+      stream(frame)
+      switchTo('B')
+      frame(roster(undefined, true))
+      frame(roster())
+      expect(queries()).toHaveLength(1)
+      expect(working()).toBe(true)
+      frame(roster(queries()[0]))
+      expect(working()).toBe(false)
+      expect(text()).toEqual(['part'])
+      expect(notices()).toEqual([])
+    })
+  })
+
+  it.each([false, true])('shares one query across idle rows and checks each stream (new delta: %s)', async newDelta => {
+    await withTabs(({ frame, switchTo, working, queries }) => {
+      const list = roster()
+      list.sessions.push({ ...list.sessions[0]!, sessionId: 'C', name: 'C' })
+      frame(list)
+      stream(frame)
+      switchTo('B')
+      stream(msg => frame({ ...msg, sessionId: 'C' }))
+      frame(list)
+      expect(queries()).toHaveLength(1)
+      expect(working()).toBe(true)
+      expect(working('C')).toBe(true)
+      if (newDelta) frame({ type: 'stream_delta', sessionId: 'C', messageId: 'm', delta: ' more' })
+      frame({ ...list, requestId: queries()[0] })
+      expect(working()).toBe(false)
+      expect(working('C')).toBe(newDelta)
+    })
+  })
+
+  it.each([false, true])('retires idle on optimistic switch before a send and delayed echoes (confirmed: %s)', async confirmed => {
+    await withTabs(({ frame, switchTo, sendInput, working, queries, rosterIds, text, notices }) => {
+      stream(frame)
+      switchTo('B')
+      frame({ type: 'session_activity', isBusy: false })
+      const [old] = queries()
+      expect(old).toEqual(expect.any(String))
+      if (confirmed) frame(roster(old))
+      expect(working()).toBe(!confirmed)
+      switchTo('A', false)
+      sendInput()
+      switchTo('B', false)
+      frame({ type: 'session_list', requestId: old, sessions: [roster().sessions[0]] })
+      expect(rosterIds()).toEqual(['A', 'B'])
+      expect(working()).toBe(true)
+      expect(text()).toEqual(['part', 'Next task'])
+      expect(notices()).toEqual([])
     })
   })
 

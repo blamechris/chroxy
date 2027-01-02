@@ -839,7 +839,13 @@ export interface PendingTrustGrant {
 
 export interface SessionState extends BaseSessionState {
   /** Display-only check for a background stream whose end may have been missed. */
-  tabIdleCheck?: { streamId: string; requestId: string; attempt: number; createdAt: number; confirmed: boolean };
+  tabIdleCheck?: {
+    streamId: string;
+    requestId: string;
+    attempt: number;
+    createdAt: number;
+    phase: 'checking' | 'busy' | 'rechecking' | 'confirmed' | 'inconclusive';
+  };
   terminalRawBuffer: string;
   // #5835 Phase 2: the authoritative live-PTY grid size the server last reported
   // for this session (terminal_size). The mirror renders at exactly this size,

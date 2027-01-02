@@ -1780,7 +1780,7 @@ export function App() {
   const getSessionVisualStatus = useCallback((session: SessionInfo): SessionStatus => {
     const state = sessionStates[session.sessionId]
     const check = state?.tabIdleCheck
-    const idleStream = session.sessionId !== activeSessionId && state?.isIdle && check?.confirmed &&
+    const idleStream = session.sessionId !== activeSessionId && state?.isIdle && check?.phase === 'confirmed' &&
       check.createdAt === session.createdAt && check.streamId === state.streamingMessageId
     return deriveSessionVisualStatus({
       isBusy: session.isBusy,
