@@ -32,6 +32,7 @@ export function createChildDiscovery({ env = process.env, send = process.send?.b
   let ready = false
   let stopWatching = null
   let legacyWarningShown = false
+  let writeFailed = false
 
   function updateLegacy(record = readBoundedJson(getConnectionInfoPath())) {
     if (!ready || !current) return
@@ -46,7 +47,15 @@ export function createChildDiscovery({ env = process.env, send = process.send?.b
       port: current.port,
     })
     // Old parents can overwrite a rotated token on tunnel recovery. Repair it.
-    if (JSON.stringify(info) !== JSON.stringify(record.value)) writeConnectionInfo(info)
+    if (JSON.stringify(info) === JSON.stringify(record.value)) return
+    // A failed write must not stop the server. The next poll tries again.
+    try {
+      writeConnectionInfo(info)
+      writeFailed = false
+    } catch (err) {
+      if (!writeFailed) log.warn(`Could not save the connection details; trying again: ${err?.message || err}`)
+      writeFailed = true
+    }
   }
 
   return {
