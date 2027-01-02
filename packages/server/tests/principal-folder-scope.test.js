@@ -20,7 +20,8 @@ afterEach(() => { while (cleanups.length) cleanups.pop()(); mock.timers.reset();
 function git(...args) { return execFileSync('git', args, { stdio: 'pipe', encoding: 'utf8', timeout: 10_000 }) }
 
 function fixture(layout) {
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'principal-folder-')))
+  // The native form spells out a shortened Windows temp folder, as the server does.
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'principal-folder-')))
   cleanups.push(() => rmSync(dir, { recursive: true, force: true }))
   const project = join(dir, 'projects', 'one')
   const outside = join(dir, 'elsewhere')
@@ -121,7 +122,8 @@ describe('principal folder scope uses recorded worktree origins', () => {
     assert.equal(f.sees(), false, 'dot segments follow the link before comparing the origin')
     f.entry.worktreeOrigin = join(f.project, 'child')
     f.client.principal.constraints.cwdRoots = [`${link}/../child`]
-    assert.equal(f.sees(), false, 'dot segments follow the link before comparing the root')
+    // Windows removes '..' from a path before following links, so this root is the project's own child there.
+    assert.equal(f.sees(), process.platform === 'win32', 'dot segments follow the system rules before comparing the root')
     f.entry.worktreeOrigin = f.project
     f.client.principal.constraints.cwdRoots = [`${link}/..`]
     assert.equal(f.sees(), true, 'roots follow filesystem dot-segment semantics')
@@ -179,6 +181,7 @@ describe('principal folder scope uses recorded worktree origins', () => {
     assert.equal(f.sees(), true)
     const dotgit = join(linked, '.git')
     const saved = readFileSync(dotgit, 'utf8')
+    rmSync(dotgit)
     writeFileSync(dotgit, 'gitdir: missing\n')
     assert.equal(f.sees(), false, 'the origin link must also be valid')
     writeFileSync(dotgit, saved)
@@ -202,6 +205,7 @@ describe('principal folder scope uses recorded worktree origins', () => {
     for (const file of [dotgit, join(gitdir, 'gitdir'), join(gitdir, 'commondir')]) {
       const saved = readFileSync(file, 'utf8')
       for (const text of ['', 'missing\n', 'x'.repeat(4097), saved + 'extra\n']) {
+        rmSync(file) // Git hides this file on Windows, and a hidden file can't be overwritten in place.
         writeFileSync(file, text)
         assert.equal(f.sees(), false, file)
       }
