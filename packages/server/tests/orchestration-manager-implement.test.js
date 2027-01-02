@@ -777,6 +777,103 @@ for (const failure of ['missing worktree', 'branch creation']) {
   })
 }
 
+// Worker A is being replaced when the user ends the run at worker B's gate.
+// Hold only the simulated auto-commit, never a real session or Git operation.
+for (const [terminal, phase] of [['failed', 'poa_review'], ['cancelled', 'result_review']]) {
+  test(`implement attempt: ${terminal} run cannot admit a late ${phase} replacement`, async (t) => {
+    const decide = redelegateOnce(phase)
+    const { sm, mgr, gitOps, start, record, calls } = attemptHarness(t, (turn) => {
+      if (turn.kind === 'epic_plan') {
+        return { kind: 'epic_plan', subtasks: ['A', 'B'].map((title) => ({ title, goal: 'implement', role: 'implement' })) }
+      }
+      if (sm.created.length > 3) return null // a leaked worker need not reply
+      return decide(turn)
+    })
+    gitOps.requiresHostGit = false // simulate a capable handoff
+    const spawn = sm.createSession.bind(sm)
+    sm.createSession = (opts) => {
+      const id = spawn(opts)
+      if (sm.created.length === 3) sm.getSession(id).session.worktreePath = null // B escalates
+      return id
+    }
+    const replacing = Promise.withResolvers()
+    const resume = Promise.withResolvers()
+    const teardown = Promise.withResolvers()
+    const commit = gitOps.autoCommit
+    gitOps.autoCommit = async (args) => {
+      // A result review has its own earlier commit, before the verdict.
+      if (record.subtasks[0].status === phase) {
+        if (record.status === 'executing') {
+          replacing.resolve()
+          await resume.promise
+        } else {
+          await teardown.promise
+        }
+      }
+      return commit(args)
+    }
+
+    const { event, payload } = await start()
+    assert.equal(event, 'gate_opened')
+    const { runId, gate } = payload
+    assert.equal(gate.nodeId, record.subtasks[1].subtaskId)
+    await replacing.promise
+    const ending = terminal === 'failed'
+      ? mgr.resolveGate(runId, gate.gateId, { decision: 'reject' })
+      : mgr.runAction(runId, 'cancel')
+    // Resume A during failure teardown, or after cancellation has finished.
+    if (terminal === 'cancelled') {
+      teardown.resolve()
+      await ending
+      assert.deepEqual(sm.listSessions(), [])
+    } else {
+      assert.deepEqual(sm.listSessions(), [sm.created[1].sessionId])
+    }
+    assert.equal(record.status, terminal)
+    const seq = record.lastSeq
+    resume.resolve()
+    await new Promise(setImmediate) // drain the released continuation
+    teardown.resolve()
+    await ending
+
+    assert.deepEqual(sm.listSessions(), [], 'no worker outside the teardown snapshot')
+    assert.equal(sm.created.length, 3, 'architect and two original workers only')
+    assert.equal(calls('createBranch').length, 1)
+    assert.deepEqual(calls('mergeNoFf'), [])
+    assert.equal(record.lastSeq, seq, 'no new subtask status or session attachment')
+    const { run } = mgr.getRunSnapshot(runId)
+    assert.equal(run.status, terminal)
+    assert.equal(run.nodes[0].sessionId, sm.created[1].sessionId)
+  })
+}
+
+for (const step of ['branchExists', 'createBranch']) {
+  test(`implement attempt: cancellation during ${step} prevents late setup and attachment`, async (t) => {
+    const { sm, mgr, gitOps, record, calls } = attemptHarness(t, implementDecider())
+    gitOps.requiresHostGit = false
+    const entered = Promise.withResolvers()
+    const resume = Promise.withResolvers()
+    const original = gitOps[step]
+    gitOps[step] = async (...args) => {
+      const result = await original(...args)
+      entered.resolve()
+      await resume.promise
+      return result
+    }
+    mgr.createAndStartRun({ goal: 'Implement', cwd: '/repo', autoApprovePlan: true })
+    await entered.promise
+    await mgr.runAction(record.runId, 'cancel')
+    const seq = record.lastSeq
+    resume.resolve()
+    await new Promise(setImmediate)
+    assert.equal(record.status, 'cancelled')
+    assert.equal(calls('createBranch').length, step === 'branchExists' ? 0 : 1)
+    assert.equal(record.lastSeq, seq, 'no late attachment')
+    assert.deepEqual(sm.created[1].session.sends, [])
+    assert.deepEqual(sm.listSessions(), [])
+  })
+}
+
 test('implement attempt: an occupied first choice is left intact', async (t) => {
   const { record, start, gitOps, calls } = attemptHarness(t, implementDecider())
   gitOps.branchExists = async (_, name) => ({ exists: name === `chroxy/orch/${record.runId}/${record.subtasks[0].subtaskId}` })
