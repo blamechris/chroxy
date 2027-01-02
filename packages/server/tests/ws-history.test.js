@@ -164,6 +164,7 @@ describe('sendPostAuthInfo — base auth_ok payload', () => {
     assert.ok(Object.prototype.hasOwnProperty.call(authOk, 'webFeatures'))
     assert.equal(authOk.capabilities.agentConnections, true)
     assert.equal(authOk.capabilities.directoryListingRequestIdV1, true) // #8303
+    assert.equal(authOk.capabilities.mcpServerOpRequestIdV1, true) // #10401
   })
 
   it('includes startup recovery only in the post-auth roster of a capable unbound client (#9863, #9927)', () => {
