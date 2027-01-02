@@ -86,6 +86,13 @@ export function isStopTurnOutcome(outcome: string | null | undefined): boolean {
   return outcome === 'stopped' || outcome === 'stopped_before_output' || outcome === 'interrupted'
 }
 
+/** Match turnCompletionNoticeText's precedence without inventing a transcript
+ * marker (an interrupted provider result need not mean a lost connection). */
+export function isInterruptedResult(msg: Record<string, unknown>): boolean {
+  return msg.turnOutcome === 'interrupted' ||
+    (msg.turnOutcome === undefined && msg.endedByStop !== true && msg.interrupted === true)
+}
+
 /** True for the `system` message {@link appendTurnOutcomeMarker} builds. */
 export function isTurnOutcomeMarker(m: ChatMessage): boolean {
   return m.type === 'system' && m.turnOutcome !== undefined

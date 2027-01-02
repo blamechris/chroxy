@@ -1,9 +1,9 @@
 import { describe, it, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, readFileSync, writeFileSync, statSync } from 'node:fs'
+import { mkdtempSync, rmSync, readFileSync, writeFileSync, statSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { buildTokenPersistCallback } from '../src/server-cli.js'
+import { buildTokenPersistCallback, persistTokenToConfigFile } from '../src/server-cli.js'
 import { TokenManager } from '../src/token-manager.js'
 
 /**
@@ -21,13 +21,8 @@ import { TokenManager } from '../src/token-manager.js'
  *      reach `writeFileRestricted` with `durable: true`; a routine `'scheduled'`
  *      rotation is fail-safe and must stay non-durable.
  *
- *   2. The outer `isKeychainAvailable()` guard. `keychain.setToken()` RETURNS
- *      SILENTLY when the keychain is unavailable (keychain.js: `if
- *      (!isKeychainAvailable()) return`) — no throw, no boolean. Without the
- *      outer guard the callback would call it, write NOTHING anywhere, and
- *      resolve as success: a revoke acked for a write that never happened. The
- *      keychain stub below reproduces that silent-return contract exactly, so
- *      deleting the guard makes these tests go red instead of staying green.
+ *   2. Storage selection. An unavailable keychain or an unconfirmed save uses
+ *      the file fallback. A confirmed keychain save removes the file token.
  *
  *   3. The seams' DEFAULTS. Injecting all of them pins the callback's shape and
  *      none of the wiring `startServer` actually runs, so the last block drives
@@ -56,6 +51,7 @@ function spies({ keychainAvailable, setTokenBehaviour = 'ok', writeResult = { du
         if (!available()) return
         keychainWrites.push(token)
       },
+      _getToken: () => keychainWrites.at(-1),
       _write: (file, body, opts) => {
         // Boxed so a FALSY non-Error (`null`, `undefined`, `''`) is expressible —
         // those are precisely the values that break a bare `err.message`.
@@ -76,6 +72,94 @@ describe('token onPersist callback (#7055)', () => {
     writeFileSync(configFile, JSON.stringify({ apiToken: 'old-token', port: 8765 }, null, 2))
   })
   afterEach(() => { try { rmSync(dir, { recursive: true, force: true }) } catch { /* */ } })
+
+  it('durable removal rewrites an existing token-free file and reports unconfirmed durability', () => {
+    writeFileSync(configFile, JSON.stringify({ port: 8765 }))
+    const writes = []
+    assert.throws(() => persistTokenToConfigFile(configFile, undefined, {
+      durable: true,
+      _write: (...args) => { writes.push(args); return { durabilityUnconfirmed: 'fsync failed' } },
+    }), /could not be fsynced/)
+    assert.equal(writes.length, 1)
+    assert.deepEqual(JSON.parse(writes[0][1]), { port: 8765 })
+    assert.equal(writes[0][2].durable, true)
+  })
+
+  it('non-durable removal leaves a token-free file unchanged', () => {
+    writeFileSync(configFile, '{}')
+    persistTokenToConfigFile(configFile, undefined, { _write: () => assert.fail('unexpected rewrite') })
+  })
+
+  it('durable removal leaves a missing file absent', () => {
+    rmSync(configFile)
+    persistTokenToConfigFile(configFile, undefined, { durable: true, _write: () => assert.fail('unexpected creation') })
+    assert.equal(existsSync(configFile), false)
+  })
+
+  for (const failure of ['throw', 'callback']) {
+    it(`a supervised ${failure} send failure is logged and the save continues`, () => {
+      const previousSend = process.send
+      const previousSupervised = process.env.CHROXY_SUPERVISED
+      process.env.CHROXY_SUPERVISED = '1'
+      process.send = (message, callback) => {
+        assert.deepEqual(message, { type: 'startup_token_replacing' })
+        if (failure === 'throw') throw new Error('IPC send failed')
+        callback(new Error('IPC send failed'))
+      }
+      try {
+        const s = spies({ keychainAvailable: false })
+        buildTokenPersistCallback({ configFile, ...s.seams })('new-token', { reason: 'revoke' })
+        assert.equal(s.fileWrites.length, 1)
+        assert.ok(s.logged.some(message => message.includes('IPC send failed')))
+      } finally {
+        if (previousSend === undefined) delete process.send
+        else process.send = previousSend
+        if (previousSupervised === undefined) delete process.env.CHROXY_SUPERVISED
+        else process.env.CHROXY_SUPERVISED = previousSupervised
+      }
+    })
+  }
+
+  it('an unsupervised save sends no replacement message', () => {
+    const previousSend = process.send
+    const previousSupervised = process.env.CHROXY_SUPERVISED
+    delete process.env.CHROXY_SUPERVISED
+    let sent = 0
+    process.send = () => { sent++ }
+    try {
+      const s = spies({ keychainAvailable: false })
+      buildTokenPersistCallback({ configFile, ...s.seams })('new-token', { reason: 'scheduled' })
+      assert.equal(s.fileWrites.length, 1)
+      assert.equal(sent, 0)
+    } finally {
+      if (previousSend === undefined) delete process.send
+      else process.send = previousSend
+      if (previousSupervised === undefined) delete process.env.CHROXY_SUPERVISED
+      else process.env.CHROXY_SUPERVISED = previousSupervised
+    }
+  })
+
+  it('a successful supervised send completes before persistence without logging an error', () => {
+    const previousSend = process.send
+    const previousSupervised = process.env.CHROXY_SUPERVISED
+    process.env.CHROXY_SUPERVISED = '1'
+    const events = []
+    process.send = (message, callback) => { events.push(message.type); callback(null) }
+    try {
+      const s = spies({ keychainAvailable: false })
+      buildTokenPersistCallback({
+        configFile, ...s.seams,
+        _write: () => events.push('write'),
+      })('new-token', { reason: 'scheduled' })
+      assert.deepEqual(events, ['startup_token_replacing', 'write'])
+      assert.deepEqual(s.logged, [])
+    } finally {
+      if (previousSend === undefined) delete process.send
+      else process.send = previousSend
+      if (previousSupervised === undefined) delete process.env.CHROXY_SUPERVISED
+      else process.env.CHROXY_SUPERVISED = previousSupervised
+    }
+  })
 
   describe('reason → durability', () => {
     it("a 'revoke' reaches writeFileRestricted with durable: true", () => {
@@ -107,14 +191,14 @@ describe('token onPersist callback (#7055)', () => {
   })
 
   describe('keychain limb', () => {
-    it('an available keychain takes the token and the config file is left alone', () => {
+    it('an available keychain takes the token and removes the config file token', () => {
       const s = spies({ keychainAvailable: true })
       buildTokenPersistCallback({ configFile, ...s.seams })('new-token', { reason: 'revoke' })
 
       assert.deepEqual(s.keychainWrites, ['new-token'])
-      assert.equal(s.fileWrites.length, 0, 'the keychain owns the token when it is available')
-      assert.equal(JSON.parse(readFileSync(configFile, 'utf-8')).apiToken, 'old-token',
-        'and config.json is not rewritten behind the keychain')
+      assert.equal(s.fileWrites.length, 1)
+      assert.equal(Object.hasOwn(JSON.parse(s.fileWrites[0].body), 'apiToken'), false)
+      assert.equal(s.fileWrites[0].opts.durable, true)
     })
 
     it('a keychain write FAILURE falls back to the config file and still reports success', () => {
@@ -131,10 +215,7 @@ describe('token onPersist callback (#7055)', () => {
     })
 
     it('an UNAVAILABLE keychain never resolves on a write that went nowhere', () => {
-      // The whole point: `_setToken` here silently no-ops when unavailable, just
-      // like the real one. If the outer availability guard is removed, the
-      // callback calls it, nothing is stored ANYWHERE, and it still returns
-      // cleanly — a revoke acked for a write that never happened.
+      // The fake setter follows the real unavailable-keychain return value.
       const s = spies({ keychainAvailable: false })
       buildTokenPersistCallback({ configFile, ...s.seams })('new-token', { reason: 'revoke' })
 
@@ -269,7 +350,7 @@ describe('token onPersist callback (#7055)', () => {
       }
     })
 
-    it('a defaulted keychain limb returns SILENTLY and stores nothing when the keychain is unavailable', () => {
+    it('an unconfirmed keychain save falls back to the config file', () => {
       // Force the availability probe true while leaving `_setToken` defaulted:
       // the REAL setToken re-checks availability itself and returns without
       // throwing and without storing anything. That silent-return is the premise
@@ -286,8 +367,8 @@ describe('token onPersist callback (#7055)', () => {
         () => buildTokenPersistCallback({ configFile, _isKeychainAvailable: () => true })('never-stored', { reason: 'revoke' }),
         'the real setToken does not signal failure — no throw, no boolean',
       )
-      assert.equal(JSON.parse(readFileSync(configFile, 'utf-8')).apiToken, 'old-token',
-        'nothing reached the keychain and nothing reached the file: a revoke that would have acked a write that never happened, which is what the outer guard prevents')
+      assert.equal(JSON.parse(readFileSync(configFile, 'utf-8')).apiToken, 'never-stored',
+        'the file contains the token when the keychain save cannot be confirmed')
     })
   })
 })

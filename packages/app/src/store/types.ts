@@ -344,6 +344,8 @@ export interface SessionNotification {
   sessionId: string;
   sessionName: string;
   eventType: 'permission' | 'question' | 'completed' | 'error' | 'plan';
+  /** Display variant of 'completed' so a later completion replaces the same row. */
+  interrupted?: boolean;
   message: string;
   timestamp: number;
   requestId?: string;

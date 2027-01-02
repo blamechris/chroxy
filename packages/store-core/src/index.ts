@@ -1358,6 +1358,7 @@ export { markTurnBoundary } from './turn-boundaries'
 export {
   appendTurnOutcomeMarker,
   readResultTurnOutcome,
+  isInterruptedResult,
   isStopTurnOutcome,
   isTurnOutcomeMarker,
   isSystemTabMessage,

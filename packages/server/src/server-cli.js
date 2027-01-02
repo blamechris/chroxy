@@ -69,7 +69,7 @@ import { clientActiveProvider, overlayBroadcastReachesProvider, broadcastRosterP
 // environment-manager.js itself remains behind the dynamic import below
 // (`if (config?.environments?.enabled)`).
 import { UNREACHABLE_STATUSES } from './environment-statuses.js'
-import { resolveSkipPermissions, buildEnvironmentBackend, isUserShellEnabled, getAllowAnyModelProviders, isSemanticTitlesEnabled, resolveSemanticTitleModel, resolveSemanticTitleTimeoutMs, resolveBinaryProvenanceMode, isBinarySignatureGateEnabled, applyCodexBinaryConfig, resolveSessionNaming } from './config.js'
+import { API_TOKEN_EXPLICIT, resolveSkipPermissions, buildEnvironmentBackend, isUserShellEnabled, getAllowAnyModelProviders, isSemanticTitlesEnabled, resolveSemanticTitleModel, resolveSemanticTitleTimeoutMs, resolveBinaryProvenanceMode, isBinarySignatureGateEnabled, applyCodexBinaryConfig, resolveSessionNaming } from './config.js'
 import { sweepStaleProviderDirs } from './sweep-stale-provider-dirs.js'
 import { buildOrchestrationManager } from './orchestration/build-manager.js'
 import { buildSchedulerEngine } from './scheduler.js'
@@ -116,13 +116,20 @@ const SERVER_VERSION = packageJson.version
  * #6965's existing path surface it.
  *
  * @param {string} configFile
- * @param {string} newToken
+ * @param {string|undefined} newToken - undefined removes the file token
  * @param {{ durable?: boolean, _write?: Function }} [opts]
  */
 export function persistTokenToConfigFile(configFile, newToken, { durable = false, _write = writeFileRestricted } = {}) {
-  const raw = existsSync(configFile) ? readFileSync(configFile, 'utf-8') : '{}'
+  let raw
+  try { raw = readFileSync(configFile, 'utf-8') } catch (err) {
+    if (err?.code !== 'ENOENT') throw err
+    if (newToken === undefined) return
+    raw = '{}'
+  }
   const cfg = JSON.parse(raw)
-  cfg.apiToken = newToken
+  if (!durable && newToken === undefined && !Object.hasOwn(cfg, 'apiToken')) return
+  if (newToken === undefined) delete cfg.apiToken
+  else cfg.apiToken = newToken
   const outcome = _write(configFile, JSON.stringify(cfg, null, 2), { durable })
   if (durable && outcome?.durabilityUnconfirmed) {
     throw new Error(
@@ -140,28 +147,38 @@ export function persistTokenToConfigFile(configFile, newToken, { durable = false
  * durable revoke) yet nothing executed it: the gate tests supply a synthetic
  * `onPersist`, and every local/CI run disables the keychain.
  *
- * The keychain seam matters more than it looks. `setToken()` re-checks
- * availability itself and RETURNS SILENTLY when the keychain is unavailable — no
- * throw, no boolean. The outer `_isKeychainAvailable()` guard is the only thing
- * stopping that from becoming a persist that writes nothing anywhere and still
- * reports success, i.e. a revoke acked for a write that never happened.
+ * Confirm the keychain save before removing the higher-priority file token.
+ * An unavailable keychain or an unconfirmed save uses the file fallback.
  *
  * @param {object} opts
  * @param {string} opts.configFile - path to `~/.chroxy/config.json`
- * @param {{ error: Function }} [opts.logger]
+ * @param {boolean} [opts.tokenExplicit]
+ * @param {{ error: Function, warn: Function }} [opts.logger]
  * @param {Function} [opts._isKeychainAvailable] - test seam
  * @param {Function} [opts._setToken] - test seam
+ * @param {Function} [opts._getToken] - test seam
  * @param {Function} [opts._write] - test seam, forwarded to persistTokenToConfigFile
  * @returns {(newToken: string, ctx?: { reason?: string }) => void}
  */
 export function buildTokenPersistCallback({
   configFile,
+  tokenExplicit = false,
   logger = log,
   _isKeychainAvailable = isKeychainAvailable,
   _setToken = setToken,
+  _getToken = getToken,
   _write = writeFileRestricted,
 } = {}) {
   return (newToken, { reason } = {}) => {
+    if (process.env.CHROXY_SUPERVISED === '1' && process.send) {
+      const report = err => logger.error(`Failed to notify supervisor of token replacement: ${err?.message || err}`)
+      try {
+        process.send({ type: 'startup_token_replacing' }, err => { if (err) report(err) })
+      } catch (err) { report(err) }
+    }
+    if (reason === 'revoke' && tokenExplicit) {
+      logger.warn('This token was set by API_TOKEN, a command-line option or another config file. Update it there too, or the next start will use it again.')
+    }
     // #6927 — a 'revoke' is the operator panic button (a compromised primary
     // token killed NOW). Persist it DURABLY so a power loss within the OS
     // writeback window can't roll config.json back to the compromised token and
@@ -175,10 +192,14 @@ export function buildTokenPersistCallback({
       if (_isKeychainAvailable()) {
         try {
           _setToken(newToken)
+          if (_getToken() !== newToken) throw new Error('Keychain save could not be confirmed')
         } catch {
           // Keychain write failed — fall back to config file
           persistToFile()
+          return
         }
+        // The file takes precedence over the keychain on the next start.
+        persistTokenToConfigFile(configFile, undefined, { durable, _write })
       } else {
         persistToFile()
       }
@@ -824,7 +845,7 @@ export function emergencyCleanupSync({ kind, tunnel, wsServer, sessionManager, l
   try { wsServer?.close() } catch {}
   // NO await — see the invariant above.
   try { if (tunnel) tunnel.stop() } catch {}
-  try { removeConnectionInfo() } catch {}
+  try { removeConnectionInfo(process.pid) } catch {}
 }
 
 // #8029: the set of typed errors `runProviderPreflight` (via
@@ -925,6 +946,7 @@ export function resolveStartupApiToken({ config, noAuth, envApiToken, readKeycha
 
 export async function startCliServer(config) {
   const envApiToken = takeStartupSecrets()
+  const tokenExplicit = config[API_TOKEN_EXPLICIT] ?? !!envApiToken
   applyCodexBinaryConfig(config)
   // Enable JSON log format if configured
   if (config.logFormat === 'json') {
@@ -1490,7 +1512,7 @@ export async function startCliServer(config) {
     tokenExpiry: config.tokenExpiry || null,
     // #7055 — the callback body lives in `buildTokenPersistCallback` (above) so
     // both its limbs are testable; as an inline closure nothing could drive it.
-    onPersist: buildTokenPersistCallback({ configFile }),
+    onPersist: buildTokenPersistCallback({ configFile, tokenExplicit }),
   })
   if (tokenManager) tokenManager.start()
 
@@ -1843,6 +1865,7 @@ export async function startCliServer(config) {
   const startupDisplay = new StartupDisplay({
     pairingManager,
     tokenManager,
+    port: PORT,
     apiToken: API_TOKEN,
     showToken: !!config.showToken || process.env.CHROXY_SHOW_TOKEN === '1',
     logger: log,
@@ -2019,5 +2042,5 @@ export async function startCliServer(config) {
   orchestrator.install()
 
   // Return references for supervised child drain protocol
-  return { sessionManager, wsServer }
+  return { sessionManager, wsServer, startupDisplay }
 }

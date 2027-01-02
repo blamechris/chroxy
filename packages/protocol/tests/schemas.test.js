@@ -1919,6 +1919,23 @@ describe('@chroxy/protocol schemas', () => {
       assert.equal(result.data.evaluatorIteration, 1)
     })
 
+    it('retains optional held-input identity and rejects malformed identity', async () => {
+      const { ServerEvaluatorClarifySchema } = await import('../src/schemas/server.ts')
+      const payload = {
+        type: 'evaluator_clarify', sessionId: 's1', originalDraft: 'fix it',
+        clarification: 'Which file?', reasoning: '', evaluatorIterationId: 'iter-1', evaluatorIteration: 1,
+      }
+      for (const identity of [{ messageId: 'u1' }, { messageId: 'u1', attempt: 2 }]) {
+        const result = ServerEvaluatorClarifySchema.safeParse({ ...payload, ...identity })
+        assert.ok(result.success)
+        assert.equal(result.data.messageId, identity.messageId)
+        assert.equal(result.data.attempt, identity.attempt)
+      }
+      for (const identity of [{ messageId: '' }, { messageId: 12 }, { attempt: 0 }, { attempt: 1.5 }, { attempt: '2' }, { attempt: Number.MAX_SAFE_INTEGER + 1 }]) {
+        assert.ok(!ServerEvaluatorClarifySchema.safeParse({ ...payload, ...identity }).success)
+      }
+    })
+
     it('validates evaluator_clarify at max iteration (3)', async () => {
       const { ServerEvaluatorClarifySchema } = await import('../src/schemas/server.ts')
       const result = ServerEvaluatorClarifySchema.safeParse({

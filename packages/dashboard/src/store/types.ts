@@ -587,6 +587,9 @@ export type PermissionDecision = 'allow' | 'deny' | 'allowSession' | 'allowAlway
 // reconnect mid-clarify drops the inline prompt block; the operator
 // re-types and the next round-trip reproduces it.
 export interface PendingEvaluatorClarify {
+  /** Held input identity; absent with older servers. */
+  messageId?: string;
+  attempt?: number;
   /** Server-generated id used to dedup events on replay. */
   evaluatorIterationId: string;
   /** 1-based clarify-loop counter, capped at MAX_EVALUATOR_ITERATIONS (3). */
@@ -648,6 +651,8 @@ export interface SessionNotification {
   sessionId: string;
   sessionName: string;
   eventType: 'permission' | 'question' | 'completed' | 'error';
+  /** Display variant of 'completed' so a later completion replaces the same row. */
+  interrupted?: boolean;
   message: string;
   timestamp: number;
   requestId?: string;
@@ -851,11 +856,13 @@ export interface SessionState extends BaseSessionState {
   effectiveThinkingLevel?: ThinkingLevel | null;
   /**
    * #9272 — wall-clock time of the latest LIVE `result` that ended its turn as
-   * stopped or interrupted (`isStopTurnOutcome`); replayed results never write
+   * stopped or interrupted (including a bare interruption flag); replayed results never write
    * it. Dashboard-only; read through `sessionStopStamp` to gate the
    * unfocused-window "Finished" notification.
    */
   lastTurnStoppedAt?: number;
+  /** Replaced on a busy edge or Stop, even if React batches those frames. */
+  notificationTurn?: { stopped: boolean };
   // Per-session auto-approval rules (mirrors server-side sessionRules, updated
   // via permission_rules_updated). Used by the "Allow for Session" flow to
   // append new rules without losing existing ones. Optional: undefined until

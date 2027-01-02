@@ -274,7 +274,7 @@ for (const ending of ['deadline, then success and completion', 'Stop before the 
     const peers = []
     const noop = () => {}
     const ctx = nsCtx({
-      sessionManager: h.mgr, send: (_ws, m) => acks.push(m), broadcast: (m) => peers.push(m), broadcastToSession: noop,
+      sessionManager: h.mgr, send: (_ws, m) => acks.push(m), broadcast: (m) => peers.push(m), broadcastToSession: (_sid, m) => peers.push(m),
       updatePrimary: noop, getPrimary: noop, checkpointManager: { createCheckpoint: async () => {} },
       permissionSessionMap: new Map(), questionSessionMap: new Map(), pendingPermissions: new Map(), clients: new Map(),
     })

@@ -1,17 +1,22 @@
 import { join } from 'path'
-import { existsSync, readFileSync, unlinkSync, mkdirSync } from 'fs'
+import { existsSync, readFileSync, unlinkSync, mkdirSync, lstatSync } from 'fs'
 import { writeFileRestricted } from './platform.js'
 import { configDir, configPath } from './config-dir.js'
+import { readBoundedJson } from './utils/small-file.js'
 import { probePidLiveness, PID_ALIVE, PID_DEAD } from './utils/pid-liveness.js'
 
 export function getConnectionInfoPath() {
   return configPath('connection.json')
 }
 
+const publications = new Map()
+
 export function writeConnectionInfo(info) {
   const dir = configDir()
   mkdirSync(dir, { recursive: true })
-  writeFileRestricted(join(dir, 'connection.json'), JSON.stringify(info, null, 2))
+  const path = join(dir, 'connection.json')
+  writeFileRestricted(path, JSON.stringify(info, null, 2))
+  publications.set(path, lstatSync(path, { bigint: true }))
 }
 
 /**
@@ -33,11 +38,9 @@ export function writeConnectionInfo(info) {
  * other probe error, a missing or malformed pid) now preserves the record: "could not
  * verify" is not "dead".
  *
- * Known, pre-existing race (documented, not introduced here): a reader can probe the
- * old record's dead PID, a restarting daemon can then write its own record, and this
- * unlink removes the new one. What this call does in that case: it returns null and
- * transmits no credential. No claim is made here about what callers do next. Until
- * the daemon writes its record again, readers find none.
+ * Cleanup rereads the PID and checks the file identity captured before probing.
+ * A replaced or modified record is preserved, including a reused PID. The
+ * final identity check and unlink are not a cross-process lock.
  *
  * This reader still collapses "unverified" and "not running" into null. A caller that
  * must word them differently uses `readConnectionState()` below (#9229).
@@ -76,8 +79,9 @@ export function readConnectionState(deps = {}) {
   const probe = typeof deps.probePidLiveness === 'function' ? deps.probePidLiveness : probePidLiveness
   const connFile = getConnectionInfoPath()
   if (!existsSync(connFile)) return { info: null, reason: CONNECTION_NO_RECORD }
-  let info
+  let info, publication
   try {
+    publication = lstatSync(connFile, { bigint: true })
     info = JSON.parse(readFileSync(connFile, 'utf-8'))
   } catch {
     return { info: null, reason: CONNECTION_NO_RECORD }
@@ -85,13 +89,30 @@ export function readConnectionState(deps = {}) {
   if (!info || typeof info !== 'object') return { info: null, reason: CONNECTION_NO_RECORD }
   const liveness = probe(info.pid)
   if (liveness === PID_DEAD) {
-    removeConnectionInfo() // the existing ESRCH cleanup, retained (see above)
+    removeRecordedConnectionInfo(info.pid, publication)
     return { info: null, reason: CONNECTION_DEAD }
   }
   if (liveness === PID_ALIVE) return { info, reason: CONNECTION_ALIVE }
   return { info: null, reason: CONNECTION_LIVENESS_UNVERIFIED }
 }
 
-export function removeConnectionInfo() {
-  try { unlinkSync(getConnectionInfoPath()) } catch {}
+function removeRecordedConnectionInfo(pid, publication) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return
+  const path = getConnectionInfoPath()
+  try {
+    const record = readBoundedJson(path)
+    if (record.state !== 'ok' || record.value.pid !== pid) return
+    const stat = lstatSync(path, { bigint: true })
+    if (publication && (stat.dev !== publication.dev || stat.ino !== publication.ino || stat.mtimeNs !== publication.mtimeNs)) return
+    unlinkSync(path)
+  } catch (err) {
+    if (err?.code !== 'ENOENT') return err
+  }
+}
+
+// A matching PID alone could be a previous process with a reused PID.
+// Returns the error when this process's own record could not be removed.
+export function removeConnectionInfo(pid) {
+  const publication = publications.get(getConnectionInfoPath())
+  return publication ? removeRecordedConnectionInfo(pid, publication) : undefined
 }

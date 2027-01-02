@@ -132,7 +132,8 @@ try { wsVersion = requireFromServer('ws/package.json').version } catch { /* no p
 // ws Receiver states (lib/receiver.js) that dropBeforeLogin relies on. They are
 // internal, so the receiver is only rewound on a ws release whose numbering has
 // been checked; elsewhere a drop falls back to the payload caps and terminate.
-const RECEIVER_STATES_CHECKED_FOR = new Set(['8.23.1'])
+// package.json pins one of these releases exactly.
+const RECEIVER_STATES_CHECKED_FOR = new Set(['8.23.1', '8.23.4'])
 const RECEIVER_GET_INFO = 0
 const RECEIVER_INFLATING = 5
 const RECEIVER_DEFER_EVENT = 6
@@ -687,7 +688,7 @@ function _isSecureRequest(req) {
  *   { type: 'rate_limited', message, retryAfterMs, requestId? }       — client rate-limited (requestId echoes a refused read_file's, #9749)
  *   { type: 'agent_spawned', sessionId, toolUseId, description, startedAt } — a Task/Agent subagent spawned. #7340: the field list here read `agentId, parentToolId, model` — three names the emitter has never sent (see event-normalizer's `agent_spawned`); corrected alongside the lifecycle fix. `toolUseId` is the spawning tool_use block's id, and is the key `agent_completed` / `agent_event` correlate on.
  *   { type: 'agent_completed', sessionId, toolUseId }    — that subagent reached a terminal state: the provider's own terminal signal (the CLI/SDK `task_notification`, byok's child returning, or a cancel), or turn end, whichever comes first. Turn end completes every tracked subagent EXCEPT one whose backgrounding the provider itself confirmed (#7340) — those outlive their turn deliberately, and `task_notification` is then their only finalizer. The exemption applies on the claude-cli path only, where a persistent child can still deliver it; see `_clearMessageState` in base-session.js.
- *   { type: 'agent_event', sessionId, parentToolUseId, eventType, payload } — Task subagent intermediate wire event re-emit (#5016, transient; eventType is one of `tool_start` / `tool_input_delta` / `tool_result` / `stream_delta`)
+ *   { type: 'agent_event', sessionId, parentToolUseId, eventType, payload } — Task subagent intermediate events (#5016), including `tool_start`, `tool_input_delta`, `tool_result`, `stream_delta` and `warning`. Transient events are absent from a full history reload. A successful Task includes its warnings in the final tool_result.
  *   { type: 'background_work_changed', sessionId, pending, busyReason?, backgroundShellCount? } — pending background shells snapshot changed (#4307, transient; `pending: [{ shellId, command, startedAt }, …]`; #8302: `busyReason` is `'turn'` | `'background-shells'` | `null` and `backgroundShellCount` is the tracker size, quiesced shells included — both omitted when the session cannot be resolved)
  *   { type: 'shell_pending_approval', approvalId, hint?, requestId? } — #6277 host-local user-shell approval: a requested user-shell spawn is HELD pending the host operator's out-of-band approval (`chroxy shell approve <id>`). Informational; dashboard-only banner for v1. The normal `session_switched` confirms on approval, a `session_error` (SHELL_APPROVAL_DENIED) on deny.
  *   { type: 'activity_snapshot', sessionId, schemaVersion, entries } — Control Room full activity tree for a session, on subscribe/resync (#5161 schema; emitter #5160; `entries: [{ id, kind, label, status, startedAt, endedAt?, parentId?, outputRef?, terminatedReason? }, …]`)
@@ -760,7 +761,7 @@ function _isSecureRequest(req) {
  *   { type: 'chroxy_context_hint_changed', sessionId, value: boolean } — per-session Chroxy context hint toggle changed (#3805)
  *   { type: 'session_preamble_changed', sessionId, value: string } — per-session preamble changed (#4660)
  *   { type: 'evaluator_rewrite', sessionId, originalDraft, rewritten, reasoning, evaluatorIterationId } — auto-evaluator rewrite verdict broadcast (#3208 schema, #3186 emit, #3188 dashboard handler)
- *   { type: 'evaluator_clarify', sessionId, originalDraft, clarification, reasoning, evaluatorIterationId, evaluatorIteration } — auto-evaluator clarify verdict broadcast (#3208 schema, #3186 emit, #3188 dashboard handler)
+ *   { type: 'evaluator_clarify', sessionId, messageId?, attempt?, originalDraft, clarification, reasoning, evaluatorIterationId, evaluatorIteration } — auto-evaluator clarify verdict broadcast (#3208 schema, #3186 emit, #3188 dashboard handler)
  *   { type: 'stdin_dropped_totals', sessionId, bytes, count, reason, escalated } — cumulative SidecarProcess pre-dial-cap drop totals (#3544, transient)
  *   { type: 'orchestration_runs_snapshot', requestId?, generatedAt, runs: [RunSummary], error? } — orchestration runs-list survey (#6691, dashboard-only v1)
  *   { type: 'orchestration_run_snapshot', requestId?, generatedAt, seq, run: RunDetail|null, error? } — one run's full detail (pull-only; run:null = degraded reply) (#6691)

@@ -53,7 +53,7 @@ When an agent wants something the session's rules don't already cover, Chroxy pa
 
 ## Prerequisites
 
-- **Node.js 22+** — Required for the server:
+- **Node.js `^22.13.0 || >=23.4.0`** with working built-in `node:sqlite` support — Required for the server:
   ```bash
   # macOS
   brew install node@22
@@ -148,7 +148,7 @@ chroxy start
 
 > **Install the scoped name, not the bare one.** `@chroxy/server` is this project. The unscoped `chroxy` package on npm belongs to someone else and is unrelated — `npm i -g chroxy` or `npx chroxy` **outside a clone of this repo** installs that package, not this one.
 
-Node 22 is the minimum. The `chroxy` binary runs under `#!/usr/bin/env node`, so if Homebrew's `node@22` isn't on your default `PATH`, prefix **every** `chroxy` command — not just `start`:
+The server requires Node.js `^22.13.0 || >=23.4.0` with working built-in `node:sqlite` support. The `chroxy` binary runs under `#!/usr/bin/env node`, so if Homebrew's `node@22` isn't on your default `PATH`, prefix **every** `chroxy` command — not just `start`:
 
 ```bash
 PATH="/opt/homebrew/opt/node@22/bin:$PATH" chroxy init
@@ -347,7 +347,7 @@ This binds the server locally and prints a **token-gated dashboard URL**. With `
 
 Download the latest MSI from the [Releases page](https://github.com/blamechris/chroxy/releases/latest) and double-click to install. WebView2 is preinstalled on Windows 11; on Windows 10, install it once from https://developer.microsoft.com/microsoft-edge/webview2/.
 
-**Prerequisite — a supported Node.js runtime.** The MSI bundles the Chroxy server but **not** a Node runtime, so the tray launches the server with your **system Node** (discovered from `%ProgramFiles%\nodejs`, nvm-windows, or `PATH`). Install it first — `winget install OpenJS.NodeJS.LTS` — otherwise the tray window opens but the server won't start. Chroxy needs Node.js 22.13 or later in the 22 line, or 23.4 or later. The in-app check names each refused runtime and its reason. Install a supported runtime, then use the tray's Start/Restart.
+**Prerequisite — Node.js `^22.13.0 || >=23.4.0` with working built-in `node:sqlite` support.** The MSI bundles the Chroxy server but **not** a Node runtime, so the tray launches the server with your **system Node** (discovered from `%ProgramFiles%\nodejs`, nvm-windows, or `PATH`). Install it first — `winget install OpenJS.NodeJS.LTS` — otherwise the tray window opens but the server won't start. The app names each Node.js it refuses and why. Install Node.js 22.13 or later in the 22 line, or 23.4 or later, then use the tray's Start/Restart.
 
 ### Desktop tray app — build from source
 
@@ -467,7 +467,7 @@ git clone https://github.com/blamechris/chroxy.git
 cd chroxy
 npm install
 
-# Terminal 1: Start the server (Node 22 required)
+# Terminal 1: Start the server (Node.js ^22.13.0 || >=23.4.0 required)
 PATH="/opt/homebrew/opt/node@22/bin:$PATH" chroxy start
 
 # Terminal 2: Start Expo dev server (for mobile hot-reload)
@@ -482,7 +482,7 @@ cargo tauri dev
 ### Running Tests
 
 ```bash
-# Server tests (Node 22 required)
+# Server tests (Node.js ^22.13.0 || >=23.4.0 required)
 cd packages/server
 PATH="/opt/homebrew/opt/node@22/bin:$PATH" npm test
 

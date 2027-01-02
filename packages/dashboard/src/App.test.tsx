@@ -1034,6 +1034,25 @@ describe('App', () => {
     })
 
     describe('#5206 session-close confirmation', () => {
+      it.each([
+        { name: 'Local chat', question: 'Close "Local chat"?' },
+        { name: '', question: 'Close this session?' },
+      ])('explains the shared effect of closing Ollama session "$name" (#10406)', ({ name, question }) => {
+        const destroySession = vi.fn()
+        const sessions = twoSessions.map(s => s.sessionId === 's2'
+          ? { ...s, name, provider: 'ollama', hasTerminal: false }
+          : s)
+        stateOverrides = { connectionPhase: 'connected', sessions, activeSessionId: 's1', destroySession, confirmSessionClose: true }
+        render(<App />)
+        fireEvent.click(within(screen.getByTestId('session-tab-s2')).getByTestId('tab-close'))
+        expect(screen.getByTestId('confirm-dialog-message').textContent).toBe(
+          `${question} This will end the session on all connected devices.`,
+        )
+        fireEvent.click(screen.getByTestId('confirm-dialog-cancel'))
+        expect(screen.queryByTestId('confirm-dialog')).toBeNull()
+        expect(destroySession).not.toHaveBeenCalled()
+      })
+
       it('clicking a tab × opens the confirm dialog instead of destroying immediately (default on)', () => {
         const destroySession = vi.fn()
         stateOverrides = { connectionPhase: 'connected', sessions: twoSessions, activeSessionId: 's1', destroySession, confirmSessionClose: true }
@@ -5643,6 +5662,27 @@ describe('#7535 — the OS turn-complete notification click applies no half-swit
     fireEvent.click(screen.getByTestId('sidebar-panel-slot-launcher-control-room'))
     expect(screen.getByTestId('control-room-main')).toBeInTheDocument()
   }
+
+  it('announces the next turn when the previous interruption and restart render together (#10399)', () => {
+    stateOverrides = {
+      connectionPhase: 'connected',
+      sessions: [ALPHA, BETA],
+      activeSessionId: 's2',
+      sessionStates: { s1: sessionState(false), s2: sessionState(true) },
+    }
+    const { rerender } = render(<App />)
+    const restart = { notificationTurn: { stopped: false }, lastTurnStoppedAt: Date.now() }
+    for (const isIdle of [false, true]) {
+      stateOverrides = {
+        ...stateOverrides,
+        sessionStates: { s1: { ...sessionState(isIdle), ...restart }, s2: sessionState(true) },
+      }
+      rerender(<App />)
+    }
+    act(() => { vi.advanceTimersByTime(STOP_SIGNAL_GRACE_MS + 1) })
+    expect(sendNativeNotificationMock).toHaveBeenCalledOnce()
+    expect(sendNativeNotificationMock).toHaveBeenCalledWith('Chroxy: Alpha', expect.objectContaining({ sessionId: 's1' }))
+  })
 
   it('CONTROL: a LISTED session jumps, and the click closes the Control Room', () => {
     // The success path is unchanged, and it is asserted first so the two

@@ -102,7 +102,7 @@
 
 .setup-wizard-dep-row--unknown .setup-wizard-dep-icon,
 .setup-wizard-dep-row--checking .setup-wizard-dep-icon {
-  color: var(--warning-fg);
+  color: var(--warning-indicator, var(--warning-fg));
 }
 
 .setup-wizard-dep-label {

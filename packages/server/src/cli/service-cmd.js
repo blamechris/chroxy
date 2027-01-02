@@ -31,7 +31,7 @@ export function registerServiceCommand(program) {
       try {
         nodePath = resolveNode22Path()
       } catch (err) {
-        console.error(`Error: ${err.message}`)
+        console.error(err.message)
         process.exit(1)
       }
 
@@ -194,10 +194,6 @@ export function registerServiceCommand(program) {
 
       if (!status.installed) {
         console.error('Chroxy service is not installed.')
-        process.exit(1)
-      }
-      if (!status.running) {
-        console.error('Chroxy service is not running.')
         process.exit(1)
       }
 

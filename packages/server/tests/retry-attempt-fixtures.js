@@ -58,6 +58,7 @@ export async function buildRetryAttemptFrames(refuseAgain = false, beforeResend 
   const primary = new Map()
   const ctx = nsCtx({
     sessionManager: mgr, send: capture, broadcast: (frame) => peer.push(structuredClone(frame)),
+    broadcastToSession: (_sid, frame) => peer.push(structuredClone(frame)),
     updatePrimary: (sid, cid) => primary.set(sid, cid), getPrimary: (sid) => primary.get(sid),
     checkpointManager: {}, permissionSessionMap: new Map(), questionSessionMap: new Map(),
     pendingPermissions: new Map(), clients: new Map(),

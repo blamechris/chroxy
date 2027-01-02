@@ -23,6 +23,7 @@ import {
   consoleAlert, noopHaptic, noopPush, createStorageAdapter,
   utf16Prefix,
   resolveSessionId,
+  isServerAssignedMessageId,
   handleUserInput as sharedUserInput,
   handleMessage as sharedMessageHandler,
   // #7603: shared release path for the container-lost state (see `case 'result'`).
@@ -175,6 +176,7 @@ import {
   // #7326 — the chip for a truncated / refused / stopped turn, appended on the
   // same unconditional live-or-replayed `result` path (turn-outcome-marker.ts).
   appendTurnOutcomeMarker,
+  isInterruptedResult,
   isStopTurnOutcome,
   handleServerError as sharedServerError,
   serverErrorEndsTurn,
@@ -1858,6 +1860,14 @@ export function updateSession(sessionId: string, updater: (session: SessionState
   // session with no replay window open, which is nearly always.
   if (patch.messages) noteReplayMessagesUpdate(sessionId, current.messages, patch.messages);
   const updated = { ...current, ...patch };
+  // React can observe busy → busy when an interruption, idle and the next
+  // start arrive together. Use frame order, even for identical timestamps.
+  // Only a new busy edge resets a Stop, never another busy ping or a replayed result.
+  if (patch.lastTurnStoppedAt != null || patch.stoppedAt != null) {
+    updated.notificationTurn = { stopped: true };
+  } else if (current.isIdle !== false && updated.isIdle === false) {
+    updated.notificationTurn = { stopped: false };
+  }
   const newSessionStates = { ...state.sessionStates, [sessionId]: updated };
 
   if (sessionId === state.activeSessionId) {
@@ -2009,6 +2019,7 @@ function pushSessionNotification(
   eventType: SessionNotification['eventType'],
   message: string,
   requestId?: string,
+  extra?: { interrupted?: boolean },
 ): void {
   const state = getStore().getState();
   if (sessionId === state.activeSessionId) return;
@@ -2022,6 +2033,7 @@ function pushSessionNotification(
     message,
     timestamp: Date.now(),
     ...(requestId ? { requestId } : {}),
+    ...(extra?.interrupted ? { interrupted: true } : {}),
   };
   getStore().setState((s) => {
     const filtered = s.sessionNotifications.filter(
@@ -2588,6 +2600,8 @@ function handleEvaluatorClarify(msg: Record<string, unknown>, get: MsgGet, _set:
   if (!targetId || !get().sessionStates[targetId]) return;
 
   const pending: PendingEvaluatorClarify = {
+    ...(typeof msg.messageId === 'string' && msg.messageId ? { messageId: msg.messageId } : {}),
+    ...(typeof msg.attempt === 'number' && Number.isSafeInteger(msg.attempt) && msg.attempt > 0 ? { attempt: msg.attempt } : {}),
     evaluatorIterationId,
     evaluatorIteration,
     originalDraft,
@@ -2601,6 +2615,18 @@ function handleEvaluatorClarify(msg: Record<string, unknown>, get: MsgGet, _set:
     if (state.pendingEvaluatorClarify?.evaluatorIterationId === evaluatorIterationId) return {};
     return { pendingEvaluatorClarify: pending };
   });
+}
+
+// Missing identity or an evicted anchor cannot prove that the question was answered.
+export function clarifyAnsweredInHistory(ss: SessionState): boolean {
+  const pending = ss.pendingEvaluatorClarify;
+  if (!pending?.messageId) return false;
+  const held = ss.messages.findIndex((m) => m.type === 'user_input' && m.id === pending.messageId
+    && (pending.attempt === undefined || m.attempt === pending.attempt));
+  return held !== -1 && ss.messages.slice(held + 1).some(
+    (m) => m.type === 'user_input' && !m.notSent && m.source !== 'daemon'
+      && !isServerAssignedMessageId(m.id),
+  );
 }
 
 // #3298: community skill is awaiting first-activation trust grant. Add
@@ -6744,6 +6770,13 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
             return withNotice ? { messages: withNotice as SessionState['messages'] } : {};
           });
         }
+        // #10392: the echo that retires a clarify card only reaches viewers of the
+        // session, so one answered while this client was away shows up only here.
+        // While another replay is open the list can hold the history twice; wait for the last end.
+        if (endTargetId && !isSessionReplaying(endTargetId)) {
+          updateSession(endTargetId, (ss) =>
+            clarifyAnsweredInHistory(ss) ? { pendingEvaluatorClarify: null } : {});
+        }
         // Mark replayed prompts as answered — the premise being that any prompt
         // in history has already been resolved by the server.
         //
@@ -6783,7 +6816,7 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       if (!userInput) break;
       // #8301: the daemon wrote this turn (the CI wake), not a person. Optional on
       // the wire: absent for typed input and for an older server.
-      const fromDaemon = msg.source === 'daemon';
+      const fromDaemon = msg.source === 'daemon' || isServerAssignedMessageId(userInput.chatMessage.id);
       // Write user message to terminal buffer for Output view. `appendTerminalData`
       // writes to the ACTIVE session's buffer whatever session the input belongs
       // to, so a turn for a background session (a wake, or another client typing
@@ -6805,7 +6838,10 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
         };
         // A daemon turn answers nothing: the server still holds the clarify
         // question, so the card must stay until a person responds to it.
-        if (ss.pendingEvaluatorClarify && !fromDaemon) patch.pendingEvaluatorClarify = null;
+        const pending = ss.pendingEvaluatorClarify;
+        const isHeldInput = pending?.messageId === userInput.chatMessage.id
+          && (pending.attempt === undefined || pending.attempt === userInput.chatMessage.attempt);
+        if (pending && !fromDaemon && !isHeldInput) patch.pendingEvaluatorClarify = null;
         return patch;
       });
       break;
@@ -6908,6 +6944,7 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       _deltaIdRemaps.clear();
       const normalized = sharedResultUsage(msg, get().activeSessionId);
       const targetId = normalized.sessionId;
+      const interrupted = isInterruptedResult(msg);
       // Resolve cost: server provides it for Claude; compute client-side for
       // sessions whose provider really cannot return a cost number (Codex,
       // Gemini). The provider gate is intentionally narrow — see
@@ -6958,11 +6995,11 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
           : {}),
         lastResultCost: resolvedCost,
         lastResultDuration: normalized.lastResultDuration,
-        // #9272: a turn a Stop (or a restart) ended is not "finished" — stamp
+        // #9272/#10399: a stopped or interrupted turn is not "finished" — stamp
         // it for the unfocused-window notification. A REPLAYED result (history
         // replay, or the restore-time `interrupted` one) is an old turn's end and
         // must not mark the current one, mirroring handleResultUsage's own test.
-        ...(isStopTurnOutcome(normalized.turnOutcome?.outcome)
+        ...((interrupted || isStopTurnOutcome(normalized.turnOutcome?.outcome))
           && typeof msg.historySeq !== 'number' && msg.replayed !== true
           ? { lastTurnStoppedAt: Date.now() }
           : {}),
@@ -6978,7 +7015,7 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       const sawLiveTurn = !!targetId && !replayedResult && _liveTurnSessions.delete(targetId);
       const noticeText = turnCompletionNoticeText(msg.turnOutcome, msg.interrupted, msg.endedByStop);
       if (targetId && get().sessionStates[targetId] && sawLiveTurn && noticeText !== null) {
-        pushSessionNotification(targetId, 'completed', noticeText);
+        pushSessionNotification(targetId, 'completed', noticeText, undefined, { interrupted });
       }
       if (targetId && get().sessionStates[targetId]) {
         // Force a new messages array reference so selectors detect the change,

@@ -20,6 +20,7 @@
 // god function.
 
 import QRCode from 'qrcode'
+import { createChildDiscovery } from '../discovery-publisher.js'
 import { writeConnectionInfo as defaultWriteConnectionInfo } from '../connection-info.js'
 
 // #2339: the one token-masking helper, shared with supervisor.js and covered by
@@ -75,12 +76,13 @@ export class StartupDisplay {
    *   supervised?: boolean,
    *   supervisorTerminal?: boolean,
    *   isTerminal?: () => boolean,
+   *   port?: number,
    * }} deps
    *   `writeConnectionInfo` is an optional injection seam (defaults to the real
    *   side-car writer) so tests can capture it without touching ~/.chroxy.
    *   `supervised`: running as the supervisor's child. Its stdout is a pipe that
    *   the supervisor re-logs, and the supervisor owns the connect display, so no
-   *   QR is rendered.
+   *   QR is rendered. Discovery goes to the parent over IPC.
    *   `supervisorTerminal`: the supervisor reported that its own stdout is an
    *   interactive terminal ({@link supervisorReportsTerminal}); it then prints the
    *   child's --show-token lines raw to that terminal only.
@@ -88,14 +90,17 @@ export class StartupDisplay {
    *   `process.stdout.isTTY`). The full token is written only when this is true
    *   or `supervisorTerminal` is; URLs are written in full only when this is true.
    */
-  constructor({ pairingManager, tokenManager, apiToken, showToken, logger, writeConnectionInfo, supervised, supervisorTerminal, isTerminal }) {
+  constructor({ pairingManager, tokenManager, apiToken, showToken, logger, writeConnectionInfo, supervised, supervisorTerminal, isTerminal, port }) {
     this._pairingManager = pairingManager || null
     this._tokenManager = tokenManager || null
     this._apiToken = apiToken
+    this._port = port
     this._showToken = !!showToken
     this._log = logger
-    this._writeConnectionInfo = writeConnectionInfo || defaultWriteConnectionInfo
     this._supervised = !!supervised
+    this._discovery = this._supervised && typeof process.send === 'function' ? createChildDiscovery() : null
+    if (this._discovery) process.once('disconnect', () => this._discovery.close())
+    this._writeConnectionInfo = writeConnectionInfo || this._discovery?.publish || defaultWriteConnectionInfo
     this._supervisorTerminal = supervisorTerminal === true
     this._isTerminal = typeof isTerminal === 'function' ? isTerminal : () => process.stdout.isTTY === true
     this._pairingNoteShown = false
@@ -106,6 +111,8 @@ export class StartupDisplay {
     this._currentWsUrl = null
     this._currentTunnelMode = 'none'
   }
+
+  discoveryReady() { return this._discovery?.ready() }
 
   get currentWsUrl() { return this._currentWsUrl }
   set currentWsUrl(v) { this._currentWsUrl = v }
@@ -128,6 +135,7 @@ export class StartupDisplay {
    * currentWsUrl/currentTunnelMode (the caller sets those — see class header).
    */
   async displayQr(wsUrlStr, httpUrlStr, modeLabel) {
+    const apiToken = this._tokenManager?.currentToken ?? this._apiToken
     const pairingUrl = this.buildPairingUrl(wsUrlStr)
     if (pairingUrl) {
       // The QR encodes the pairing id; the --show-token lines carry the API token;
@@ -153,12 +161,12 @@ export class StartupDisplay {
         }
         console.log(`\nConnect manually:`)
       }
-      const displayToken = revealToken ? this._apiToken : maskToken(this._apiToken)
+      const displayToken = revealToken ? apiToken : maskToken(apiToken)
       console.log(`   URL:   ${shownWsUrl}`)
       console.log(`   Token: ${displayToken}`)
       if (shownHttpUrl) {
         if (revealToken) {
-          console.log(`   Dashboard: ${shownHttpUrl}/dashboard?token=${this._apiToken}`)
+          console.log(`   Dashboard: ${shownHttpUrl}/dashboard?token=${apiToken}`)
         } else if (this._showToken) {
           console.log(`   Dashboard: ${shownHttpUrl}/dashboard (full URL not shown: output is not a terminal)`)
         } else {
@@ -170,8 +178,9 @@ export class StartupDisplay {
     this._writeConnectionInfo({
       wsUrl: wsUrlStr,
       httpUrl: httpUrlStr,
-      apiToken: this._apiToken,
-      connectionUrl: pairingUrl || `chroxy://${wsUrlStr.replace(/^wss?:\/\//, '')}?token=${this._apiToken}`,
+      port: this._port || Number(new URL(wsUrlStr).port) || (wsUrlStr.startsWith('wss:') ? 443 : 80),
+      apiToken,
+      connectionUrl: pairingUrl || `chroxy://${wsUrlStr.replace(/^wss?:\/\//, '')}?token=${apiToken}`,
       tunnelMode: modeLabel,
       startedAt: new Date().toISOString(),
       pid: process.pid,

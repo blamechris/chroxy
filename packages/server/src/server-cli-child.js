@@ -5,7 +5,8 @@
  * (supervisor owns the tunnel) and sends IPC messages back.
  *
  * IPC messages sent:
- *   { type: 'ready' }          — WsServer is listening
+ *   { type: 'ready', discoveryProtocol, connectionInfo } — WsServer is listening
+ *   { type: 'connection_info', info } — Current discovery metadata (IPC only)
  *   { type: 'drain_complete' } — All sessions idle, state serialized
  *
  * IPC messages received:
@@ -15,7 +16,7 @@
 import { exitAfterPreviewCleanup } from './server-cli/preview-shutdown.js'
 import { existsSync, readFileSync } from 'fs'
 import { isEntryPoint } from './utils/is-entry-point.js'
-import { mergeConfig } from './config.js'
+import { API_TOKEN_EXPLICIT, mergeConfig } from './config.js'
 import { createLogger } from './logger.js'
 import { configPath } from './config-dir.js'
 
@@ -37,13 +38,20 @@ export function loadChildConfig(path = configFile()) {
   if (existsSync(path)) {
     fileConfig = JSON.parse(readFileSync(path, 'utf-8'))
   }
-  return mergeConfig({
+  const config = mergeConfig({
     fileConfig,
     defaults: {
       port: 8765,
       noAuth: false,
     },
   })
+  // New supervisors distinguish an explicit launch from a saved-state restart.
+  if (process.env.CHROXY_TOKEN_EXPLICIT !== undefined) {
+    return Object.defineProperty({ ...config }, API_TOKEN_EXPLICIT, {
+      value: process.env.CHROXY_TOKEN_EXPLICIT === '1',
+    })
+  }
+  return config
 }
 
 // Module-level references for drain handler access
@@ -124,7 +132,7 @@ async function main() {
 
   // Notify supervisor that we're ready
   if (process.send) {
-    process.send({ type: 'ready' })
+    process.send({ type: 'ready', ...refs?.startupDisplay?.discoveryReady() })
   }
 }
 
