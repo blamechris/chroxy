@@ -175,7 +175,7 @@ export async function handleDrain(timeout, {
   }
 
   // Ack drain complete
-  send?.({ type: 'drain_complete' })
+  if (send) send({ type: 'drain_complete' })
 }
 
 // Only wire process-global handlers + run main() when this file is the forked

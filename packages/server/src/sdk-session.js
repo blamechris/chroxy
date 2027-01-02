@@ -1258,11 +1258,6 @@ export class SdkSession extends BaseSession {
     return !!this._drainingTurn || super.hasTurnWorkPending()
   }
 
-  _canPrepareInputDispatch() {
-    // SDK queries start on demand, without a persistent child readiness event.
-    return !this._drainingTurn && super._canPrepareInputDispatch(true)
-  }
-
   _resumeInputDrain() {
     if (!this._drainingTurn) super._resumeInputDrain()
   }

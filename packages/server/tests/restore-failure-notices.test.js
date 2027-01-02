@@ -555,6 +555,31 @@ describe('#9927 discarding parked failures', () => {
       assert.equal(!!saved.failedRestore.acknowledged, false)
     })
 
+    it(`${action} corrects a failed acknowledgement even with another snapshot pending`, async () => {
+      const { sm, statePath } = bootDaemon([parkedEntry(0)])
+      const writer = sm._persistence._writer
+      const gate = Promise.withResolvers()
+      const entered = Promise.withResolvers()
+      let first = true
+      sm._persistence._writer = request => {
+        if (!first) return writer(request)
+        first = false
+        entered.resolve()
+        return gate.promise
+      }
+      const actionResult = sm[action]({ sessionId: hex(1) })
+      await entered.promise
+      sm.serializeState()
+      assert.ok(sm._persistence._pending, 'another snapshot is waiting behind the failed write')
+      gate.resolve({ result: 'failed', error: new Error('held write failed') })
+      assert.equal((await actionResult).ok, false)
+      await sm._persistence.whenIdle()
+      const saved = readDisk(statePath).sessions.find(entry => entry.id === hex(1))
+      assert.ok(saved, 'an action reported as failed keeps its original failure')
+      assert.equal(!!saved.failedRestore.acknowledged, false)
+      assert.equal(!!sm._failedRestores.get(hex(1)).acknowledged, false)
+    })
+
     it(`${action} rejects a published write with an unconfirmed durability caveat`, async () => {
       const { sm, statePath } = bootDaemon([parkedEntry(0)])
       const real = sm._persistence._writer

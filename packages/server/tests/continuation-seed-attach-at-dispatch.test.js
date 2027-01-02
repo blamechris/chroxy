@@ -179,7 +179,7 @@ describe('continuation seed: attached when the input is written, not when it is 
     assert.equal(t.held()?.claimed, false, 'no claim is held while it waits')
     assert.deepEqual(t.saved().pendingFollowUps, [{ id: 'u1', text: 'first' }], 'on disk: the user\'s own text')
     assert.equal(t.saved().continuationSeed.claimed, undefined, 'on disk: the seed is still owed')
-    assert.deepEqual(t.disk.durable, [], 'waiting startup input takes no seed claim or durable claim write')
+    assert.deepEqual(t.disk.durable.map(state => !!state.sessions[0].continuationSeed?.claimed), [true, false], 'startup input claims, then returns the unused seed when the provider queues it')
     await t.startChild()
     assert.equal(writes.length, 1)
     assert.ok(carriesTranscript(writes[0]) && writes[0].endsWith('User request:\nfirst'))

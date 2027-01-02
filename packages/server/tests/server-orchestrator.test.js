@@ -233,6 +233,29 @@ describe('ServerOrchestrator — crash handlers (onFatal)', () => {
   })
 })
 
+for (const supervised of [false, true]) {
+  it(`fatal preview cleanup keeps the ${supervised ? 'supervised 1' : 'foreground 5.5'} second ceiling`, async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const original = process.env.CHROXY_SUPERVISED
+    process.env.CHROXY_SUPERVISED = supervised ? '1' : '0'
+    const entered = Promise.withResolvers()
+    const { orchestrator, exits } = build({ wsServer: {
+      settleDevPreviews() { entered.resolve(); return new Promise(() => {}) },
+    } })
+    try {
+      orchestrator._onFatal('Uncaught exception', new Error('fatal preview test'))
+      await entered.promise
+      t.mock.timers.tick(supervised ? 999 : 5499)
+      assert.deepEqual(exits, [], 'preview cleanup keeps its complete budget')
+      t.mock.timers.tick(2)
+      assert.deepEqual(exits, [1])
+    } finally {
+      if (original === undefined) delete process.env.CHROXY_SUPERVISED
+      else process.env.CHROXY_SUPERVISED = original
+    }
+  })
+}
+
 describe('ServerOrchestrator — install', () => {
   // SIGHUP included (#5336): Node's default SIGHUP action is to terminate the
   // process, which bypasses the shutdown() state flush — so a daemon whose

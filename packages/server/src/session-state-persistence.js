@@ -62,20 +62,6 @@ export class SessionStatePersistence {
     this._lastPersistFn = null
   }
 
-  /** Path of this process's async temp file. */
-  _asyncTmpPath() {
-    return `${this._stateFilePath}.tmp-${process.pid}-async`
-  }
-
-  /**
-   * Best-effort removal of this process's async temp (shutdown, after the final
-   * synchronous write). An in-flight write that loses its temp fails harmlessly:
-   * its generation is already stale, so it would not have published anyway.
-   */
-  discardAsyncTemp() {
-    try { fs.unlinkSync(this._asyncTmpPath()) } catch { /* absent or locked: best effort */ }
-  }
-
   /**
    * Remove temp files left by writers that died mid-write (SIGKILL, OOM, power
    * loss). They are up to ~30 MB each and hold session data, and the pid in the

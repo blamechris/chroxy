@@ -17,18 +17,19 @@
  *   - a definite rejection, a synchronous throw, or a send that settles with no outcome
  *     at all (nothing was written, #10114): returned to pending, so the next input
  *     carries it.
- * Input waiting behind a turn or a preparation queues without claiming the seed. A
- * queued input encountering another claim waits until it is settled. A direct input
- * whose seed is claimed elsewhere is refused (`continuation_seed_pending`). A claim that
- * cannot be recorded durably refuses the input too (`continuation_seed_unpersisted`).
- * Both refusals are retry-safe and nothing is sent. A daemon wake has nobody to resend it,
+ * Inputs are prepared in one shared lane in arrival order. Providers retain their
+ * existing queue or busy refusal behavior after preparation. A held seed refuses
+ * with `continuation_seed_pending`; an unconfirmed claim refuses with
+ * `continuation_seed_unpersisted`. Both refusals are retry-safe and nothing is sent. A daemon wake has nobody to resend it,
  * so it asks for `plainIfUnclaimable` instead: it is sent without the transcript, as it was
  * before #10116, and the seed stays where it was (with the other input's claim, or owed to
  * the next input). A wake is then never held back or lost over the seed.
  *
  * A session with no seed owed (every session that was not continued, and a continued one
- * once its seed is consumed) costs one map lookup: the text and options pass through.
+ * once its seed is consumed) passes text and options through synchronously when
+ * its lane is empty.
  */
+import { runInputLane } from './input-lane.js'
 import { prepareInputContext } from './input-context.js'
 import { stillAuthorized } from './connection-authority.js'
 
@@ -110,10 +111,16 @@ const observe = (value) => {
   return value
 }
 
-export function sendWithContinuationSeed({
+export function sendWithContinuationSeed(args) {
+  const stopGeneration = args.stopGeneration ?? args.session._inputStopGen
+  const queuedInLane = args.session._inputLane?.active === true
+  return runInputLane(args.session, releaseLane => prepareSeedSend({ ...args, stopGeneration, queuedInLane, releaseLane }))
+}
+
+function prepareSeedSend({
   sessionManager: sm, sessionId, session, text, buildText = withSeedContext(text),
   attachments = [], sendOptions = {}, plainIfUnclaimable = false, canDispatch = null,
-  stopGeneration = session._inputStopGen,
+  stopGeneration = session._inputStopGen, queuedInLane = false, releaseLane,
 }) {
   let plainPrompt
   try { plainPrompt = buildText(null) } catch (err) { throw notDispatched(err) }
@@ -124,15 +131,19 @@ export function sendWithContinuationSeed({
   const allowed = () => notStopped()
     && (typeof sendOptions.admitAtFlush !== 'function' || sendOptions.admitAtFlush() === true)
     && (typeof canDispatch !== 'function' || canDispatch() === true) && notStopped()
-  if (!notStopped()) return { refused: cancelledAdmission() }
+  if (!notStopped() || (queuedInLane && !allowed())) return { refused: cancelledAdmission() }
   if (!sm?.claimContinuationSeed || sm.hasContinuationSeed?.(sessionId) === false) {
-    return { result: observe(session.sendMessage(plainPrompt, attachments, sendOptions)) }
+    if (session._inputLane) session._inputLane.preparing = false
+    try { return { result: observe(session.sendMessage(plainPrompt, attachments, sendOptions)) } }
+    finally { releaseLane?.() }
   }
 
   let heldClaim = null
   let settlement
+  let settlementConsumed
   const settle = (consumed) => {
     if (!heldClaim) return settlement
+    settlementConsumed = consumed
     const { token } = heldClaim
     heldClaim = null
     try {
@@ -141,32 +152,40 @@ export function sendWithContinuationSeed({
     } catch { settlement = false }
     return settlement
   }
-  const attach = (queued = true) => then(settlement, () => {
-    if (!notStopped()) return { admission: cancelledAdmission() }
-    return then(sm.claimContinuationSeed(sessionId), (claim) => {
+  let cancelled = false
+  const preparations = session._inputPreparations ??= new Set()
+  const cancel = () => { cancelled = true; settle(false) }
+  const endPreparation = () => preparations.delete(cancel)
+  const refused = admission => { endPreparation(); return { admission } }
+  const attach = () => then(settlement, () => {
+    preparations.add(cancel)
+    if (cancelled || !notStopped()) return refused(cancelledAdmission())
+    return then(sm.claimContinuationSeed(sessionId, { onClaim: claim => { heldClaim = claim; if (cancelled) settle(false) } }), (claim) => {
       if (claim && !claim.busy && !claim.unpersisted) heldClaim = claim
-      if (!notStopped()) return then(settle(false), () => ({ admission: cancelledAdmission() }))
-      if (claim?.busy && queued && !plainIfUnclaimable && sm.waitForContinuationSeed) {
-        return then(sm.waitForContinuationSeed(sessionId, { signal: session._inputStopController?.signal }), () => attach(queued))
-      }
+      if (cancelled || !notStopped()) return then(settle(false), () => refused(cancelledAdmission()))
       if (claim?.busy || claim?.unpersisted) {
-        return plainIfUnclaimable ? { prompt: plainPrompt } : { admission: seedRefusalAdmission(claim.busy ? 'busy' : 'unpersisted') }
+        endPreparation()
+        return plainIfUnclaimable ? { prompt: plainPrompt } : refused(seedRefusalAdmission(claim.busy ? 'busy' : 'unpersisted'))
       }
       try {
         return {
           prompt: buildText(claim?.item ?? null),
           isCurrent: () => !claim || (heldClaim === claim && (!sm.isContinuationSeedClaimCurrent || sm.isContinuationSeedClaimCurrent(sessionId, claim.token, session))),
-          release: () => heldClaim === claim ? settle(false) : settlement,
+          release: () => { endPreparation(); return heldClaim === claim ? settle(false) : settlement },
+          started: endPreparation,
         }
       } catch (err) {
+        endPreparation()
         return then(settle(false), () => { throw notDispatched(err) })
       }
     })
   })
+  let lastRejected = false
   const callerAdmission = sendOptions.onInputAdmission
   const options = {
     ...sendOptions,
     onInputAdmission: (admission) => {
+      lastRejected = admission?.status === 'rejected' && admission.delivery === 'not_dispatched'
       if (admission?.status === 'rejected' && admission.delivery === 'not_dispatched') settle(false)
       else if ((admission?.status === 'accepted' && admission.delivery === 'dispatch_started')
         || (admission?.status === 'queued' && admission.delivery === 'queued')
@@ -175,32 +194,17 @@ export function sendWithContinuationSeed({
     },
     continuationSeed: { plainPrompt, release: () => settle(false), attach },
   }
-  // Let the provider queue first. No seed claim or reservation belongs to waiting input.
-  if (session._canPrepareInputDispatch?.() === false) {
-    if (session._processReady && session._outgoingQueue?.length && !session._hasTurnInFlight?.() && !session.hasDequeueInFlight) {
-      const queued = session.enqueueOutgoingMessage({ prompt: plainPrompt, attachments, sendOptions: options })
-      options.onInputAdmission(queued ? { status: 'queued', delivery: 'queued' } : {
-        status: 'rejected', delivery: 'not_dispatched', retrySafe: true, reason: 'queue_full', message: 'The provider input queue is full.',
-      })
-      session._resumeInputDrain?.()
-      return { result: undefined }
-    }
-    return { result: observe(session.sendMessage(plainPrompt, attachments, options)) }
-  }
-  const releaseReservation = session._reserveInputDispatch?.()
-  const finishPreparation = () => {
-    releaseReservation?.()
-    session._resumeInputDrain?.()
-  }
+  const finishPreparation = endPreparation
   const failPreparation = (err) => then(settle(false), () => { throw err })
   let prepared
   try {
-    prepared = then(attach(false), (dispatch) => {
+    prepared = then(attach(), (dispatch) => {
       if (dispatch.admission) return { refused: dispatch.admission }
       if (!allowed() || dispatch.isCurrent?.() === false) {
         return then(settle(false), () => ({ refused: cancelledAdmission() }))
       }
-      releaseReservation?.()
+      endPreparation()
+      if (session._inputLane) session._inputLane.preparing = false
       const firstClaim = heldClaim
       let result
       try { result = session.sendMessage(dispatch.prompt, attachments, heldClaim ? options : sendOptions) }
@@ -208,18 +212,19 @@ export function sendWithContinuationSeed({
       // A refusal can start an awaited release synchronously inside sendMessage.
       // Observe its returned promise before waiting for that release, even with no claim.
       observe(result)
+      if (heldClaim !== firstClaim && settlementConsumed !== false) releaseLane?.()
       if (firstClaim && heldClaim === firstClaim) {
         const settleFirst = () => heldClaim === firstClaim ? settle(false) : settlement
         if (result && typeof result.then === 'function') observe(result.then(settleFirst, settleFirst))
         else settleFirst()
       }
-      return then(settlement, () => ({ result }))
+      return settlementConsumed === false || lastRejected ? then(settlement, () => ({ result })) : { result }
     })
   } catch (err) {
     finishPreparation()
     throw err
   }
-  if (prepared && typeof prepared.then === 'function') return prepared.finally(finishPreparation)
+  if (prepared && typeof prepared.then === 'function') return prepared.catch(failPreparation).finally(finishPreparation)
   finishPreparation()
   return prepared
 }

@@ -204,13 +204,13 @@ export class ServerOrchestrator {
     if (this._shuttingDown) {
       log.error(`${kind} during shutdown: ${err?.stack || err}`)
       return awaitFinalStateWrite(this._sessionManager, { timeoutMs: CRASH_STATE_WRITE_TIMEOUT_MS, log })
-        .finally(() => exitAfterPreviewCleanup(this._wsServer, { exit: () => this._exit(1), delayMs: this._exitDelayMs, ceilingMs: 1000, log }))
+        .finally(() => exitAfterPreviewCleanup(this._wsServer, { exit: () => this._exit(1), delayMs: this._exitDelayMs, ceilingMs: process.env.CHROXY_SUPERVISED === '1' ? 1000 : 5500, log }))
     }
     this._shuttingDown = true
     log.error(`${kind}: ${err?.stack || err}`)
     Promise.resolve(this._emergencyCleanupSync({ kind, tunnel: this._tunnel, wsServer: this._wsServer, sessionManager: this._sessionManager }))
       .catch(err => log.error(`Crash cleanup failed: ${err?.message || err}`))
-      .finally(() => exitAfterPreviewCleanup(this._wsServer, { exit: () => this._exit(1), delayMs: this._exitDelayMs, ceilingMs: 1000, log }))
+      .finally(() => exitAfterPreviewCleanup(this._wsServer, { exit: () => this._exit(1), delayMs: this._exitDelayMs, ceilingMs: process.env.CHROXY_SUPERVISED === '1' ? 1000 : 5500, log }))
   }
 
   /** Register the signal + crash handlers on `process`. */

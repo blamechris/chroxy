@@ -423,6 +423,31 @@ describe('SessionManager.restoreArchivedSession (#8866)', () => {
       assert.equal(sm.listArchivedSessions().sessions.length, 0)
     })
 
+    it('releases a successfully transferred archive even if authority is lost during its write', { timeout: 5000 }, async () => {
+      makeSm()
+      const { row } = await archived()
+      const writer = sm._persistence._writer
+      const gate = Promise.withResolvers()
+      const entered = Promise.withResolvers()
+      let authorized = true
+      sm._persistence._writer = request => {
+        const ack = writer(request)
+        if (!request.durable) return ack
+        entered.resolve()
+        return gate.promise.then(() => ack)
+      }
+      const restoring = sm.restoreArchivedSession(row.archiveId, 'native', { isAuthorized: () => authorized })
+      await entered.promise
+      authorized = false
+      gate.resolve()
+      const result = await restoring
+      assert.equal(result.ok, false)
+      await sm.whenArchiveIdle()
+      assert.equal(sm._sessions.size, 1, 'the successfully started session stays live')
+      assert.equal(sm.listArchivedSessions().sessions.length, 0, 'there is only one owner after transfer')
+      sm._persistence._writer = writer
+    })
+
     it('keeps the archive and reports start failure while the durable acknowledgement is held', { timeout: 5000 }, async () => {
       makeSm()
       const { row } = await archived({ provider: 'test-restore-dead-start' })

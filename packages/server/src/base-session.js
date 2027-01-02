@@ -6,6 +6,7 @@
  * setPermissionMode validation, _clearMessageState) so CliSession,
  * SdkSession, and GeminiSession don't duplicate them.
  */
+import { runInputLane, cancelInputPreparations } from './input-lane.js'
 import { EventEmitter } from 'events'
 import { stillAuthorized } from './connection-authority.js'
 import { randomBytes } from 'crypto'
@@ -877,14 +878,11 @@ export class BaseSession extends EventEmitter {
     // instead of being announced as flushed and sent.
     this._queueStopGen = 0
     this._inputStopGen = 0
-    this._inputStopController = new AbortController()
     // Count every Stop before a provider can return early for an idle session.
     const interrupt = this.interrupt
     if (typeof interrupt === 'function') this.interrupt = (...args) => {
       this._inputStopGen++
-      const stopped = this._inputStopController
-      this._inputStopController = new AbortController()
-      stopped.abort()
+      cancelInputPreparations(this)
       return interrupt.apply(this, args)
     }
     this._activeAgents = new Map()
@@ -1255,12 +1253,7 @@ export class BaseSession extends EventEmitter {
    * @returns {boolean}
    */
   get hasDequeueInFlight() {
-    return this._dequeuesInFlight > 0 || this._inputPreparationInFlight > 0
-  }
-
-  _canPrepareInputDispatch(ready = this._processReady) {
-    return ready && !this._hasTurnInFlight() && !this.hasDequeueInFlight
-      && this._outgoingQueue.length === 0 && this._extraQueuedPromptCount() === 0
+    return this._dequeuesInFlight > 0 || this._inputLane?.preparing === true
   }
 
   _resumeInputDrain() {
@@ -1270,17 +1263,6 @@ export class BaseSession extends EventEmitter {
     else this._continueDrainAfterRefusal()
   }
 
-  // Keep ordinary sends behind an input whose seed acknowledgement is pending.
-  _reserveInputDispatch() {
-    this._inputPreparationInFlight = (this._inputPreparationInFlight || 0) + 1
-    let released = false
-    return () => {
-      if (released) return
-      released = true
-      this._inputPreparationInFlight--
-    }
-  }
-
   /**
    * #10098: new input must wait behind a dequeued item whose deferred send has not begun.
    * Live at the moment of the send, never cached. `own` is true for that item's own dispatch
@@ -1288,7 +1270,7 @@ export class BaseSession extends EventEmitter {
    * @returns {boolean}
    */
   _mustWaitForDequeue(own = false) {
-    return (this._dequeuesInFlight > 0 || this._inputPreparationInFlight > 0) && !own
+    return (this._dequeuesInFlight > 0 || this._inputLane?.preparing === true || (this._inputLane?.active === true && this._outgoingQueue.length > 0)) && !own
   }
 
   /**
@@ -1798,7 +1780,7 @@ export class BaseSession extends EventEmitter {
     // path emits `result` then drains; the abnormal paths drain via
     // _emitInterruptedTurnResult then emit `result`), so a client never sees the
     // dequeue ahead of the result that triggered it.
-    process.nextTick(async () => {
+    const dispatch = async (releaseLane) => {
       // A terminal clear may already have settled this item and released its count.
       if (!this._deferredDequeues.has(item)) return
       // #8281: the deferred send begins here. #10098: the window stays open through the
@@ -1928,6 +1910,7 @@ export class BaseSession extends EventEmitter {
         }
         let prompt = item.prompt
         let releaseSeedClaim = null
+        let seedDispatchStarted = null
         let refusalReported = false
         let sendCalled = false
         let sent
@@ -1946,6 +1929,7 @@ export class BaseSession extends EventEmitter {
             } else {
               prompt = dispatch.prompt
               releaseSeedClaim = dispatch.release || null
+              seedDispatchStarted = dispatch.started || null
               // Recheck admission after an asynchronous attachment, while still reserved.
               if (pendingDispatch && typeof pendingDispatch.then === 'function') refused = !this._admitQueuedItem(item) || dispatch.isCurrent?.() === false
               if (refused) deferredAdmission = NOT_ADMITTED_ADMISSION
@@ -1993,7 +1977,11 @@ export class BaseSession extends EventEmitter {
           this._seedRefusalNoticed = false
           this._dispatchingDequeued = true
           sendCalled = true
+          seedDispatchStarted?.()
+          if (this._inputLane) this._inputLane.preparing = false
           sent = this.sendMessage(prompt, item.attachments, dispatchOptions)
+          if (sent && typeof sent.then === 'function') sent.then(() => {}, () => {})
+          releaseLane(!!item.sendOptions?.continuationSeed)
         } catch (err) {
           this._dispatchingDequeued = false // input sent by an outcome listener is not this dispatch
           // Only a provider whose sendMessage is synchronous throws from the call itself (every
@@ -2036,9 +2024,11 @@ export class BaseSession extends EventEmitter {
         ;(this._log || log).warn(`Queued follow-up dispatch failed: ${err?.message || err}`)
       } finally {
         release()
-        if (item.sendOptions?.continuationSeed) this._resumeInputDrain()
       }
-    })
+    }
+    process.nextTick(() => runInputLane(this, dispatch).catch(err => {
+      ;(this._log || log).warn(`Queued input failed: ${err?.message || err}`)
+    }))
     return item
   }
 

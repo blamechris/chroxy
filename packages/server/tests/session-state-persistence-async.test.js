@@ -160,13 +160,25 @@ describe('async state persistence (#9928)', () => {
     assert.equal(readV(file), 'x')
   })
 
-  it('discardAsyncTemp removes this process\'s async temp only', () => {
+  it('an overtaken async writer removes its own temp without touching another writer', async () => {
     const mine = `${file}.tmp-${process.pid}-async`
     const other = `${file}.tmp-${process.pid + 1}-async`
-    fs.writeFileSync(mine, 'x'); fs.writeFileSync(other, 'x')
-    make().discardAsyncTemp()
+    const barrier = Promise.withResolvers()
+    const entered = Promise.withResolvers()
+    fs.writeFileSync(other, 'x')
+    const p = make({ asyncWriteOptions: { _fs: {
+      ...fs.promises,
+      async writeFile(...args) { entered.resolve(); await barrier.promise; return fs.promises.writeFile(...args) },
+    } } })
+    const earlier = p.writeStateAsync(stateOf('old'))
+    await entered.promise
+    p.serializeState(stateOf('final'), { final: true })
+    barrier.resolve()
+    assert.equal((await earlier).written, false)
+    await p.whenIdle()
     assert.equal(existsSync(mine), false)
     assert.equal(existsSync(other), true)
+    assert.equal(readV(file), 'final')
   })
 
   it('restoreState sweeps temps of dead pids (sync and async), keeping live, own and unrelated files', () => {

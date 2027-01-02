@@ -90,21 +90,22 @@ function fixture(t, Session = DockerSession) {
 }
 
 for (const state of ['starting', 'running']) {
-  it(`Docker FIFO while ${state}: A queues before B and only A claims at dispatch`, { timeout: 5000 }, async t => {
+  it(`Docker FIFO while ${state}: A queues before B and the lane preserves A before B`, { timeout: 5000 }, async t => {
     const h = fixture(t)
     if (state === 'running') { h.session.start(); h.session._isBusy = true }
     const barrier = h.hold()
     const a = h.send('A')
     const b = h.send('B')
-    assert.equal(h.manager._continuationSeeds.get('s1').claimed, false)
-    assert.deepEqual(h.session._outgoingQueue.map(i => i.prompt), ['A', 'B'])
+    await barrier.entered
+    assert.equal(h.manager._continuationSeeds.get('s1').claimed, true)
+    assert.deepEqual(h.session._outgoingQueue, [])
+    assert.equal(h.session._inputLane.pending.length, 1)
+    assert.deepEqual(h.writes, [])
+    barrier.release()
     await a
     await b
     if (state === 'starting') h.session.start()
     else h.session._clearMessageState()
-    await barrier.entered
-    assert.deepEqual(h.writes, [])
-    barrier.release()
     await h.idle()
     assert.equal(h.writes.length, 1)
     assert.ok(h.writes[0].includes('Archived correction answer'))
@@ -121,14 +122,15 @@ it('Codex drains older queued input before newer direct input at turn end', { ti
   const barrier = h.hold()
   const older = h.send('older')
   const newer = h.send('newer')
-  assert.equal(h.manager._continuationSeeds.get('s1').claimed, false)
-  assert.deepEqual(h.session._outgoingQueue.map(i => i.prompt), ['older', 'newer'])
+  await barrier.entered
+  assert.equal(h.manager._continuationSeeds.get('s1').claimed, true)
+  assert.equal(h.session._inputLane.pending.length, 1)
+  barrier.release()
   await older
   await newer
+  assert.deepEqual(h.session._outgoingQueue.map(i => i.prompt), ['older', 'newer'])
   h.session._isBusy = false
   h.session._maybeDequeue()
-  await barrier.entered
-  barrier.release()
   await h.idle()
   assert.equal(h.writes.length, 1)
   assert.ok(h.writes[0].endsWith('User request:\nolder'))
@@ -136,52 +138,34 @@ it('Codex drains older queued input before newer direct input at turn end', { ti
   assert.deepEqual(h.writes.slice(1), ['newer'])
 })
 
-it('a queued input waits for somebody else to return the seed, then sends with it', { timeout: 5000 }, async t => {
+it('an input refused by a foreign seed claim leaves the lane available for the next input', { timeout: 5000 }, async t => {
   const h = fixture(t)
-  await h.send('A')
-  const other = await h.manager.claimContinuationSeed('s1')
   h.session.start()
-  await tick()
+  const other = await h.manager.claimContinuationSeed('s1')
+  assert.equal((await h.send('A')).refused.reason, 'continuation_seed_pending')
   assert.deepEqual(h.writes, [])
-  assert.deepEqual(h.dequeues, [], 'waiting is not a refusal')
   await h.manager.settleContinuationSeed('s1', other.token, false)
-  await h.idle()
+  await h.send('B')
   assert.equal(h.writes.length, 1)
-  assert.ok(h.writes[0].endsWith('User request:\nA'))
-  assert.deepEqual(h.dequeues.map(e => e.reason), ['flush'])
+  assert.ok(h.writes[0].endsWith('User request:\nB'))
 })
 
-it('Stop wakes a queued attachment waiting on somebody else’s seed claim', { timeout: 5000 }, async t => {
+it('Stop cancels both the preparing input and the input behind it in the lane', { timeout: 5000 }, async t => {
   const h = fixture(t)
-  await h.send('A')
-  const other = await h.manager.claimContinuationSeed('s1')
   h.session.start()
-  await tick()
-  assert.equal(h.session.hasDequeueInFlight, true)
+  const barrier = h.hold()
+  const a = h.send('A')
+  await barrier.entered
+  const b = h.send('B')
   await h.session.interrupt()
-  await tick()
-  assert.equal(h.session.hasDequeueInFlight, false, 'Stop releases the shifted item without the other claim settling')
-  assert.equal(h.manager._continuationSeeds.get('s1').token, other.token)
-  assert.deepEqual(h.dequeues.map(e => [e.clientMessageId, e.reason]), [['A', 'interrupted']])
-  assert.equal(h.manager.listenerCount('continuation_seed_available'), 0, 'aborted wait removes its listener')
-})
-
-it('Stop during a busy-claim answer is checked before subscribing to availability', { timeout: 5000 }, async t => {
-  const h = fixture(t)
-  await h.send('A')
-  const answer = Promise.withResolvers()
-  const entered = Promise.withResolvers()
-  h.manager.claimContinuationSeed = () => { entered.resolve(); return answer.promise }
-  let waited = false
-  h.manager.waitForContinuationSeed = () => { waited = true; return new Promise(() => {}) }
-  h.session.start()
-  await entered.promise
-  await h.session.interrupt()
-  answer.resolve({ busy: true })
-  await tick()
-  assert.equal(waited, false)
-  assert.equal(h.session.hasDequeueInFlight, false)
-  assert.deepEqual(h.dequeues.map(e => e.reason), ['interrupted'])
+  barrier.release()
+  assert.equal((await a).refused.reason, 'input_cancelled')
+  assert.equal((await b).refused.reason, 'input_cancelled')
+  assert.deepEqual(h.writes, [])
+  assert.equal(h.manager._continuationSeeds.get('s1').claimed, false)
+  await h.send('C')
+  assert.equal(h.writes.length, 1)
+  assert.ok(h.writes[0].endsWith('User request:\nC'))
 })
 
 it('preparation ending without a send resumes a ready Docker drain', { timeout: 5000 }, async t => {
@@ -191,11 +175,12 @@ it('preparation ending without a send resumes a ready Docker drain', { timeout: 
   let admitted = true
   const first = sendWithContinuationSeed({ sessionManager: h.manager, sessionId: 's1', session: h.session, text: 'cancelled', canDispatch: () => admitted })
   await barrier.entered
-  await h.send('B')
+  const second = h.send('B')
   admitted = false
   h.session._drainQueueOnReady()
   barrier.release()
   assert.equal((await first).refused.reason, 'input_cancelled')
+  await second
   await h.idle()
   assert.equal(h.writes.length, 1)
   assert.ok(h.writes[0].endsWith('User request:\nB'))
