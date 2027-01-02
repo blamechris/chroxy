@@ -50,12 +50,15 @@ import { writeFileRestricted } from './platform.js'
  */
 export const EPHEMERAL_ENTRIES = new Set(['supervisor.pid', 'update.lock'])
 
+// Names the lock, its waiting receipts and the state writer generate, exactly.
+const EPHEMERAL_NAMES = [
+  /^session-state\.lock(?:-journal|-wal|-shm)?$/,
+  /^state-lock-waiting\.[1-9][0-9]*\.json(?:\.tmp-[a-f0-9]{16})?$/,
+  /^session-state\.json\.tmp-[0-9]+(?:-async)?$/,
+]
+
 export function isEphemeralEntry(name) {
-  return EPHEMERAL_ENTRIES.has(name)
-    || name.startsWith('session-state.lock')
-    || name.startsWith('state-lock-waiting.')
-    || name.startsWith('session-state.json.tmp-')
-    || name.startsWith('.migrate-')
+  return EPHEMERAL_ENTRIES.has(name) || EPHEMERAL_NAMES.some(pattern => pattern.test(name))
 }
 
 /**
