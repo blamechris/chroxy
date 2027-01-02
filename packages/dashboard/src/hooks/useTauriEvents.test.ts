@@ -83,6 +83,16 @@ describe('useTauriEvents', () => {
     expect(useConnectionStore.getState().connectionPhase).toBe('server_restarting')
   })
 
+  it('shows a refused-operation notice without disconnecting the dashboard', () => {
+    const disconnect = vi.spyOn(useConnectionStore.getState(), 'disconnect')
+    renderHook(() => useTauriEvents())
+    emit('server_notice', 'The existing Chroxy server was left running. Fixture refusal.')
+    expect(disconnect).not.toHaveBeenCalled()
+    expect(useConnectionStore.getState().connectionPhase).toBe('connected')
+    expect(useConnectionStore.getState().infoNotifications[0]?.message).toContain('left running')
+    disconnect.mockRestore()
+  })
+
   it('sets connectionError on server_error event', () => {
     renderHook(() => useTauriEvents())
     emit('server_error', { message: 'Node not found' })

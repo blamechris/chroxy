@@ -29,6 +29,7 @@ const sess = (sessionId: string, name: string, createdAt: number) =>
   ({ sessionId, name, createdAt, isBusy: false, model: null });
 const live = (over: AnyState = {}) =>
   ({ messages: [], health: 'healthy', isIdle: true, activeAgents: [], isPlanPending: false, ...over });
+const question = () => ({ messages: [{ id: 'question', type: 'prompt', toolUseId: 'q', content: 'Example?', timestamp: 1 }] });
 
 let switchSession: jest.Mock;
 
@@ -119,19 +120,42 @@ describe('SessionOverview order is stable while open (#9926)', () => {
     });
     expect(names(tree)).toEqual(['Alpha', 'Gamma', 'Beta']);
     expect(labelOf(tree, 'Beta')).toContain('Needs Attention');
+    expect(needsYou(tree)).toHaveLength(0); // notification alone is not a live card
+    patchState('b', { messages: [{ id: 'p', type: 'prompt', requestId: 'req', expiresAt: Date.now() + 1000 }] });
     const [chip] = needsYou(tree);
     expect(chip?.props.accessibilityLabel).toBe('1 session needs you');
 
     patchState('c', { isPlanPending: true });
     expect(names(tree)).toEqual(['Alpha', 'Gamma', 'Beta']);
     expect(labelOf(tree, 'Gamma')).toContain('Needs Approval');
+    expect(needsYou(tree)[0]?.props.accessibilityLabel).toBe('1 session needs you');
+    patchState('c', question());
     expect(needsYou(tree)[0]?.props.accessibilityLabel).toBe('2 sessions need you');
     act(() => tree.unmount());
   });
 
+  it('opens the named session once from Needs you and retires the shortcut without moving cards', () => {
+    const onClose = jest.fn();
+    const tree = mount(onClose);
+    const prompt = { id: 'p', type: 'prompt', requestId: 'req', expiresAt: Date.now() + 500 };
+    patchState('b', { messages: [prompt, prompt] });
+    const shortcuts = () => tree.root.findAllByType(TouchableOpacity)
+      .filter(n => n.props.accessibilityLabel === 'Open Beta, Permission');
+    expect(shortcuts()).toHaveLength(1);
+    act(() => shortcuts()[0]!.props.onPress());
+    expect(switchSession).toHaveBeenCalledWith('b');
+    expect(switchSession).toHaveBeenCalledTimes(1);
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(prompt).not.toHaveProperty('answered');
+    act(() => jest.advanceTimersByTime(500));
+    expect(shortcuts()).toHaveLength(0);
+    expect(needsYou(tree)).toHaveLength(0);
+    expect(names(tree)).toEqual(['Alpha', 'Gamma', 'Beta']);
+  });
+
   it('the needs-you chip is a polite live region with a text role', () => {
     const tree = mount();
-    patchState('b', { isPlanPending: true });
+    patchState('b', question());
     const [chip] = needsYou(tree);
     expect(chip?.props.accessibilityLiveRegion).toBe('polite');
     expect(chip?.props.accessibilityRole).toBe('text');
@@ -151,14 +175,24 @@ describe('SessionOverview order is stable while open (#9926)', () => {
       announce.mockRestore();
     });
 
+    it('announces the first live question but ignores a stale plan flag', () => {
+      const tree = mount();
+      patchState('b', { isPlanPending: true });
+      expect(announce).not.toHaveBeenCalled();
+      patchState('b', question());
+      expect(announce).toHaveBeenCalledTimes(1);
+      expect(announce).toHaveBeenCalledWith('1 session needs you');
+      act(() => tree.unmount());
+    });
+
     it('announces when the count increases, not on mount and not when it falls', () => {
-      patchState('a', { isPlanPending: true });
+      patchState('a', question());
       const tree = mount();
       expect(announce).not.toHaveBeenCalled();
-      patchState('b', { isPlanPending: true });
+      patchState('b', question());
       expect(announce).toHaveBeenCalledTimes(1);
       expect(announce).toHaveBeenLastCalledWith('2 sessions need you');
-      patchState('b', { isPlanPending: false });
+      patchState('b', { messages: [] });
       expect(announce).toHaveBeenCalledTimes(1);
       act(() => tree.unmount());
     });
@@ -166,7 +200,7 @@ describe('SessionOverview order is stable while open (#9926)', () => {
     it('does not announce on Android', () => {
       (Platform as { OS: string }).OS = 'android';
       const tree = mount();
-      patchState('b', { isPlanPending: true });
+      patchState('b', question());
       expect(announce).not.toHaveBeenCalled();
       act(() => tree.unmount());
     });
@@ -177,7 +211,7 @@ describe('SessionOverview order is stable while open (#9926)', () => {
     patchState('c', { health: 'crashed' });
     expect(labelOf(tree, 'Gamma')).toContain('Crashed');
     expect(needsYou(tree)[0]?.props.accessibilityLabel).toBe('1 session needs you');
-    patchState('b', { isPlanPending: true });
+    patchState('b', question());
     expect(needsYou(tree)[0]?.props.accessibilityLabel).toBe('2 sessions need you');
     act(() => tree.unmount());
   });

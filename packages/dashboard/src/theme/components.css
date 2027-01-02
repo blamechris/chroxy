@@ -1114,6 +1114,44 @@ a.dev-preview-chip__link:focus-visible {
   font-weight: 600;
 }
 
+.sidebar-needs-you {
+  flex-shrink: 0;
+  border-bottom: 1px solid var(--border-primary);
+}
+
+.sidebar-needs-you button {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 4px;
+  width: 100%;
+  min-height: 44px;
+  padding: 6px 8px;
+  background: transparent;
+  border: 0;
+  text-align: left;
+  color: var(--text-primary);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.sidebar-needs-you button:hover,
+.sidebar-needs-you button[aria-current] {
+  background: var(--bg-tertiary);
+}
+
+.sidebar-needs-you button:focus-visible {
+  outline: 2px solid var(--accent-blue);
+  outline-offset: -2px;
+}
+
+.sidebar-needs-you button span:last-child {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
 .sidebar-projects-status-label {
   margin-left: auto;
   text-transform: none;
@@ -1508,7 +1546,7 @@ a.dev-preview-chip__link:focus-visible {
 }
 
 .sidebar-session-dot.status-stale {
-  background: var(--warning-fg, #fbbf24);
+  background: var(--warning-indicator, var(--warning-fg, #fbbf24));
 }
 
 /* #8872 — the provider's start has not settled: a hollow dot and a dimmed,
@@ -3039,7 +3077,7 @@ button.sidebar-token-view-session-row:hover {
 }
 
 .tab-status-dot.status-stale {
-  background: var(--warning-fg, #fbbf24);
+  background: var(--warning-indicator, var(--warning-fg, #fbbf24));
   animation: none;
 }
 
@@ -6462,6 +6500,10 @@ button.sidebar-token-view-session-row:hover {
   border-left-color: var(--accent-green, #4c4);
 }
 
+.notification-banner--interrupted {
+  border-left-color: var(--accent-orange);
+}
+
 .notification-banner-content {
   display: flex;
   align-items: center;
@@ -8994,10 +9036,16 @@ button.sidebar-token-view-session-row:hover {
   padding: 8px 10px;
   border-radius: 6px;
   background: var(--warning-bg-subtle, #fbbf2422);
-  border-left: 3px solid var(--warning-fg, #fbbf24);
+  border-left: 3px solid;
   color: var(--text-secondary);
   font-size: var(--text-sm);
   line-height: 1.45;
+}
+
+/* Keep decorative stripes on the original palette independently of text contrast. */
+.provider-fix-hint,
+.child-agent-warning {
+  border-left-color: var(--warning-indicator, var(--warning-fg, #fbbf24));
 }
 
 /* #8265: one-time notice that a legacy saved default was cleared. The

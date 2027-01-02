@@ -830,7 +830,7 @@ describe('a scheduled task leaves a session a person is using alone (#9242)', ()
       assert.ok(/^A scheduled task was deleted/.test(keptNotices(sm, s)[0].content), 'absent name falls back')
     })
 
-    it('#9286: a CLEAN worktree is destroyed and no notice is recorded', async () => {
+    it('#9286: a CLEAN session closes without a kept-open notice and retains its worktree', async () => {
       const repo = makeRepo()
       const sm = newMgr()
       const eng = newEngine(sm)
@@ -841,7 +841,8 @@ describe('a scheduled task leaves a session a person is using alone (#9242)', ()
       const wt = sm.getSession(s).worktreePath
       store.remove(task.id)
       eng.refresh()
-      await waitFor(() => !existsSync(wt), 'its worktree to be removed')
+      await waitFor(() => !sm._sessions.has(s), 'the clean session to be closed')
+      assert.ok(existsSync(wt), 'writer exit is unconfirmed')
       assert.equal(noticed, 0)
       assert.equal(keptNotices(sm, s).length, 0)
     })
@@ -940,7 +941,7 @@ describe('a scheduled task leaves a session a person is using alone (#9242)', ()
       }
     })
 
-    it('a CLEAN owned worktree session is still destroyed and its worktree removed (control)', async () => {
+    it('a CLEAN owned worktree session is still destroyed without deleting its worktree (control)', async () => {
       const repo = makeRepo()
       const sm = newMgr()
       const eng = newEngine(sm)
@@ -950,8 +951,8 @@ describe('a scheduled task leaves a session a person is using alone (#9242)', ()
       assert.ok(existsSync(wt))
       store.remove(task.id)
       eng.refresh()
-      await waitFor(() => !sm.getSession(s), 'the clean session to be closed')
-      await waitFor(() => !existsSync(wt), 'its worktree to be removed')
+      await waitFor(() => !sm._sessions.has(s), 'the clean session to be closed')
+      assert.ok(existsSync(wt), 'writer exit is unconfirmed')
     })
 
     it('a worktree whose status cannot be read (not a repo) is kept (fail safe)', () => {

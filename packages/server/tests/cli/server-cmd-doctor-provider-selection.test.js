@@ -59,6 +59,7 @@ if (typeof mock.module !== 'function') {
     namedExports: {
       ...realDoctor,
       runDoctorChecks: async (opts) => {
+        assert.notEqual(opts.includeServiceRuntime, true, 'start must not check installed services')
         doctorCalls.push(opts)
         return doctorResult
       },

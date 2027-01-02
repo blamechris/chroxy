@@ -83,7 +83,8 @@ function makeCtx(entry, smOver = {}) {
   const ctx = nsCtx({
     send: createSpy((_ws, msg) => { sent.push(msg) }),
     broadcast: createSpy((msg) => { peers.push(msg) }),
-    broadcastToSession: createSpy((sid, msg) => { toSession.push({ sid, msg }) }),
+    // The user_input echo is session-scoped (#10392); tests read it from `peers`.
+    broadcastToSession: createSpy((sid, msg) => { if (msg.type === 'user_input') peers.push(msg); else toSession.push({ sid, msg }) }),
     updatePrimary: createSpy(),
     getPrimary: () => undefined,
     sessionManager: {
@@ -200,9 +201,8 @@ describe('#9912 /model in a Claude Code (SDK) session: applied to the session, n
     session.setModel = (m) => { order.push('setModel'); return setModel(m) }
     ctx.transport.broadcastToSession = (_sid, msg) => { order.push(msg.type) }
     ctx.transport.updatePrimary = () => { order.push('updatePrimary') }
-    ctx.transport.broadcast = (msg) => { order.push(`broadcast:${msg.type}`) }
     await inputHandlers.input({}, client(), input('/model claude-opus-5-6'), ctx)
-    assert.deepEqual(order, ['setModel', 'model_changed', 'recordUserInput', 'touchActivity', 'updatePrimary', 'broadcast:user_input'])
+    assert.deepEqual(order, ['setModel', 'model_changed', 'recordUserInput', 'touchActivity', 'updatePrimary', 'user_input'])
     session.destroy()
   })
 

@@ -235,7 +235,7 @@ curl -s https://your-tunnel-url.trycloudflare.com
 
 **Symptom:** Server crashes with `crypto.randomBytes is not a function` or similar.
 
-**Fix:** Chroxy requires Node 22+.
+**Fix:** Chroxy requires Node.js `^22.13.0 || >=23.4.0` with working built-in `node:sqlite` support.
 ```bash
 node --version                    # Check current version
 brew install node@22              # Install Node 22

@@ -1,4 +1,4 @@
-import { livePermissionPrompts, type ChatMessage } from '@chroxy/store-core';
+import { livePermissionPrompts, selectPromptCards, type ChatMessage } from '@chroxy/store-core';
 
 /**
  * store-core's live-permission rule, counted once per messages array. The tab
@@ -33,7 +33,8 @@ export function countLivePermissionPrompts(messages: ChatMessage[] | undefined, 
   if (cached && now >= cached.computedAt && now < cached.expiresAt) return cached.count;
 
   pendingPermissionCountStats.scans++;
-  const pending = livePermissionPrompts(messages, now);
+  // Share the overview's prompt index so both displays scan the history only once.
+  const pending = livePermissionPrompts(selectPromptCards(messages), now);
   let expiresAt = Infinity;
   for (const prompt of pending) expiresAt = Math.min(expiresAt, prompt.expiresAt!);
   counts.set(messages, { count: pending.length, computedAt: now, expiresAt });

@@ -47,9 +47,8 @@ describe('CONTRIBUTING required-checks roster (#7448)', () => {
   })
 
   // ---- positive controls ----
-  it('parses exactly the 13 required contexts and the ci.yml job names', () => {
-    // 16 since #7643 promoted Scripts Tests, Release PR Subject and Resolve
-    // Runner Target out of the not-required table.
+  it('parses exactly the 16 required contexts and the ci.yml job names', () => {
+    // The minimum-Node suite runs but is not a required protection context.
     // EXACT on purpose, not a floor: the #7499 review proved a floor of 12 let
     // any single entry vanish silently — the precise drift this file exists to
     // prevent. The count IS the subject here, so changing the required set

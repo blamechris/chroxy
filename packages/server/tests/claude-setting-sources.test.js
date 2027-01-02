@@ -478,10 +478,14 @@ describe('web task argv', () => {
     const dir = projectWithMcp('setting-sources-shim-')
     const argvPath = join(dir, 'argv.json')
     const shim = join(dir, 'shim.mjs')
+    // The remote reader parses as soon as argv.json exists. Publish only a complete record.
     writeFileSync(shim, [
       '#!/usr/bin/env node',
-      `import { writeFileSync } from 'node:fs'`,
-      `writeFileSync(${JSON.stringify(argvPath)}, JSON.stringify(process.argv.slice(2)))`,
+      `import { renameSync, writeFileSync } from 'node:fs'`,
+      `const target = ${JSON.stringify(argvPath)}`,
+      `const temp = target + '.' + process.pid + '.tmp'`,
+      'writeFileSync(temp, JSON.stringify(process.argv.slice(2)))',
+      'renameSync(temp, target)',
       'console.log("ok")',
     ].join('\n'))
     chmodSync(shim, 0o755)

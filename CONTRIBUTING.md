@@ -111,6 +111,7 @@ gate, which derives its roster from the list above.
 
 | Check | Workflow | Why it is not a merge gate |
 | --- | --- | --- |
+| `Server Tests (Minimum Node)` | `ci.yml` | Exercises the minimum supported Node.js release; expected to pass, but not configured as a required branch-protection check. |
 | `Detect Changed Paths` | `ci.yml` | Path-filter plumbing whose live consumers are `Renovate Config`, `Docker Image Smoke`, and `Verify Publish Artifacts (PR)`. Same skip-cascade shape as the rows below and it should follow the same decision. |
 | `Renovate Config` | `ci.yml` | Proposed for requiring in #7216, on the argument that its usual skipped result satisfies protection — documented, not measured here (#7641). Small external-network surface (`npx` resolving a pinned `renovate`) is the other argument for waiting. |
 | `Docker Image Smoke` | `ci.yml` | Builds the root `Dockerfile` and smoke-starts the image (#8133). New, path-filtered, and at build time it pulls a base image, Debian packages, a `cloudflared` release and ~200 npm packages from the registry — a larger external-network surface than `Renovate Config`, with no flake baseline yet. Same skip-cascade question as `Renovate Config` before it could gate. (Not to be confused with `release.yml`'s `Docker Image`, which runs only on release tags or a manual release dispatch.) |

@@ -209,14 +209,16 @@ if (printPlan) {
   // batchFiles carries the actual partition, not just its shape: a test that
   // only compares COUNTS cannot tell a correct partition from one that dropped
   // a file and duplicated another.
-  console.log(JSON.stringify({
+  // Wait for the write: process.exit() can cut off a long plan going to a pipe.
+  const plan = JSON.stringify({
     all: all.length,
     exempt: exempt.length,
     run: run.length,
     batches: batches.map((b) => b.length),
     batchFiles: batches,
     maxArgvBytes,
-  }, null, 2))
+  }, null, 2)
+  await new Promise((done) => process.stdout.write(`${plan}\n`, done))
   process.exit(0)
 }
 

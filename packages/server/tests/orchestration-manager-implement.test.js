@@ -14,6 +14,7 @@ import { EventEmitter } from 'node:events'
 import { RunSummarySchema, RunDetailSchema, ServerOrchestrationRunDeltaSchema } from '@chroxy/protocol'
 import { OrchestrationManager } from '../src/orchestration/orchestration-manager.js'
 import { RunLedger } from '../src/orchestration/run-ledger.js'
+import { applyEvent, makeRunRecord } from '../src/orchestration/run-record.js'
 import { TurnDriver } from '../src/orchestration/turn-driver.js'
 import { installTurnDrivenRegistry } from './helpers/turn-driven-registry.js'
 
@@ -62,7 +63,7 @@ class FakeSession extends EventEmitter {
 }
 
 class FakeSM extends EventEmitter {
-  constructor(decide, { architectModel = 'fable', workerModel = 'codex-m' } = {}) {
+  constructor(decide, { architectModel = 'fable', workerModel = 'codex-m', wtRoot } = {}) {
     super()
     installTurnDrivenRegistry(this)
     this.setMaxListeners(0)
@@ -70,7 +71,7 @@ class FakeSM extends EventEmitter {
     this._models = { architect: architectModel, worker: workerModel }
     this._sessions = new Map()
     this._n = 0
-    this._wtRoot = mkdtempSync(join(tmpdir(), 'impl-wt-'))
+    this._wtRoot = wtRoot ?? mkdtempSync(join(tmpdir(), 'impl-wt-'))
     this.created = []
     this.destroyedIds = []
   }
@@ -93,23 +94,23 @@ class FakeSM extends EventEmitter {
 
 function makeFakeGitOps({ conflict = false, failCreateBranch = false } = {}) {
   const calls = []
-  const branches = new Set() // stateful so redelegate exercises delete-then-recreate
+  const branches = new Set() // retained worktrees keep their branches checked out
   const rec = (name, arg) => calls.push({ name, arg })
   return {
     calls,
     integrationWorktreePath: (runId) => `/wt/${runId}/integration`,
     async branchExists(_r, b) { return { exists: branches.has(b) } },
-    async deleteBranch(_r, b) { rec('deleteBranch', b); branches.delete(b); return { deleted: true } },
+    async deleteBranch(_r, b) { rec('deleteBranch', b); return { deleted: false } },
     async createBranch(worktreePath, branchName) {
       rec('createBranch', { worktreePath, branchName })
-      if (failCreateBranch) throw new Error('createBranch failed')
+      if (failCreateBranch || branches.has(branchName)) throw new Error('createBranch failed')
       branches.add(branchName)
       return { branch: branchName, baseSha: `base_${branchName}` }
     },
     async autoCommit(a) { rec('autoCommit', a); return { committed: true, sha: 'sha1' } },
     async isDirty() { return { dirty: false } },
-    async computeCappedDiff(a) { rec('computeCappedDiff', a); return { stat: '1 file', patch: '+added line', truncated: false, omittedFiles: [], includedFiles: ['f.js'] } },
-    async createIntegrationWorktree({ runId, branchName }) { rec('createIntegrationWorktree', { runId, branchName }); return { worktreePath: `/wt/${runId}/integration`, branch: branchName } },
+    async computeCappedDiff(a) { rec('computeCappedDiff', a); return { stat: '1 file', patch: `+added line from ${a.repoDir}`, truncated: false, omittedFiles: [], includedFiles: ['f.js'] } },
+    async createIntegrationWorktree({ runId, branchName, baseSha }) { rec('createIntegrationWorktree', { runId, branchName, baseSha }); return { worktreePath: `/wt/${runId}/integration`, branch: branchName } },
     async mergeNoFf({ branch, subtaskId }) { rec('mergeNoFf', { branch, subtaskId }); return conflict ? { ok: false, conflict: true, conflictFiles: ['README.md'] } : { ok: true } },
     async abortMerge() { rec('abortMerge'); return { aborted: true } },
     async removeWorktree(a) { rec('removeWorktree', a); return { removed: true, method: 'git' } },
@@ -469,50 +470,144 @@ test('two implement subtasks merge sequentially into ONE integration worktree (n
   }
 })
 
-test('redelegate of an implement worker recreates the worktree + branch', async () => {
-  const decide = ({ role, kind, n }) => {
-    if (role === 'architect' && kind === 'epic_plan') return { kind: 'epic_plan', subtasks: [{ title: 'A', goal: 'g', role: 'implement' }] }
-    if (role === 'architect' && kind === 'poa_review') return { kind: 'poa_review', verdict: n === 1 ? 'redelegate' : 'approve' }
-    if (role === 'architect' && kind === 'result_review') return { kind: 'result_review', verdict: 'approve' }
-    if (role === 'architect' && kind === 'synthesis') return { kind: 'synthesis', reportMarkdown: '# Done' }
-    if (kind === 'plan_of_attack') return { kind: 'plan_of_attack', plan: 'p', summary: 'poa' }
-    if (kind === 'work_result') return { kind: 'work_result', summary: 's' }
-    throw new Error(`unexpected ${role}/${kind}`)
+// Exercise the public run entry point and the real status transitions, without
+// writing a journal or creating any of the simulated worker directories.
+function attemptHarness(t, decide, gitOpts = {}) {
+  const record = makeRunRecord({ runId: 'run_attempts' })
+  const apply = (type, fields) => applyEvent(record, { type, seq: record.lastSeq + 1, ts: Date.now(), ...fields })
+  const ledger = {
+    createRun: (fields) => apply('run_created', fields),
+    getRun: () => record,
+    setStatus: (_, status) => apply('run_status_changed', { status }),
+    createSubtask: (_, fields) => apply('subtask_created', fields),
+    updateSubtask: (_, subtaskId, fields) => apply('subtask_updated', { subtaskId, ...fields }),
+    attachSession: (_, subtaskId, fields) => apply('session_attached', { subtaskId, ...fields }),
+    evaluateBudget: () => ({ ok: true }),
+    recordTurnUsage() {},
+    recordCommitteeReview() {},
+    writeReport() {},
   }
-  const { sm, ledger, gitOps, mgr, cleanup } = harness(decide)
-  try {
-    const rec = mgr.createRun({ goal: 'Implement', cwd: '/repo', autoApprovePlan: true })
-    const done = waitFor(mgr, ['run_completed'])
-    await mgr.startRun(rec.runId)
-    await done
-    assert.equal(ledger.getRun(rec.runId).status, 'completed')
-    // TWO implement workers created for the one subtask (original + redelegated)
-    const workers = sm.created.filter((c) => c.opts.metadata?.orchestrationRole === 'worker.implement')
-    assert.equal(workers.length, 2, 'redelegate spawned a fresh write worker')
-    const names = gitOps.calls.map((c) => c.name)
-    assert.equal(names.filter((n) => n === 'createBranch').length, 2, 'branch created for each worker')
-    assert.ok(names.includes('deleteBranch'), 'stale branch deleted before recreate on respawn')
-  } finally {
-    cleanup()
+  const sm = new FakeSM(decide, { wtRoot: '/synthetic' })
+  const driver = new TurnDriver({ sessionManager: sm })
+  const gitOps = makeFakeGitOps(gitOpts)
+  const mgr = new OrchestrationManager({ sessionManager: sm, ledger, turnDriver: driver, gitOps, roles: ROLES_CODEX })
+  t.after(() => { driver.dispose(); return mgr.dispose() })
+  const start = () => {
+    const settled = waitFor(mgr, ['gate_opened', 'run_completed'])
+    mgr.createAndStartRun({ goal: 'Implement', cwd: '/repo', autoApprovePlan: true })
+    return settled
   }
+  const calls = (name) => gitOps.calls.filter((c) => c.name === name).map((c) => c.arg)
+  return { mgr, sm, gitOps, record, start, calls }
+}
+
+function redelegateOnce(phase) {
+  const approve = implementDecider()
+  return (turn) => turn.role === 'architect' && turn.kind === phase && turn.n === 1
+    ? { kind: phase, verdict: 'redelegate' }
+    : approve(turn)
+}
+
+for (const phase of ['poa_review', 'result_review']) {
+  test(`implement attempt: ${phase} redelegation retains the first branch and merges the reviewed replacement`, async (t) => {
+    const { mgr, sm, record, start, calls } = attemptHarness(t, redelegateOnce(phase))
+    assert.equal((await start()).event, 'run_completed')
+    const [node] = mgr.getRunSnapshot(record.runId).run.nodes
+    assert.equal(node.status, 'done')
+    const workers = sm.created.filter((c) => c.opts.metadata.orchestrationRole === 'worker.implement')
+    assert.equal(workers.length, 2)
+    const branches = calls('createBranch')
+    assert.equal(branches.length, 2)
+    const [first, second] = branches
+    assert.equal(first.branchName, `chroxy/orch/${record.runId}/${node.nodeId}`)
+    assert.notEqual(second.branchName, first.branchName)
+    assert.notEqual(second.worktreePath, first.worktreePath)
+    assert.deepEqual(calls('deleteBranch'), [])
+    const diffs = calls('computeCappedDiff')
+    assert.equal(diffs.length, phase === 'poa_review' ? 1 : 2)
+    assert.equal(diffs.at(-1).repoDir, workers[1].session.worktreePath)
+    assert.equal(diffs.at(-1).baseSha, `base_${second.branchName}`)
+    const reviews = sm.created[0].session.sends.filter((s) => s.includes('kind "result_review"'))
+    assert.equal(reviews.length, diffs.length)
+    assert.ok(reviews.at(-1).includes(`+added line from ${second.worktreePath}`))
+    assert.ok(!reviews.at(-1).includes(first.worktreePath))
+    assert.equal(calls('createIntegrationWorktree')[0].baseSha, diffs.at(-1).baseSha)
+    assert.deepEqual(calls('mergeNoFf'), [{ branch: second.branchName, subtaskId: node.nodeId }])
+    assert.deepEqual(calls('removeWorktree').map((a) => a.worktreePath), [`/wt/${record.runId}/integration`])
+    assert.equal(node.branch, second.branchName)
+  })
+}
+
+for (const failure of ['missing worktree', 'branch creation']) {
+  test(`implement attempt: ${failure} failure on replacement escalates before briefing and permits a fresh retry`, async (t) => {
+    const { mgr, sm, gitOps, record, start, calls } = attemptHarness(t, redelegateOnce('result_review'))
+    const spawn = sm.createSession.bind(sm)
+    sm.createSession = (opts) => {
+      const id = spawn(opts)
+      if (sm.created.length === 3 && failure === 'missing worktree') sm.getSession(id).session.worktreePath = null
+      return id
+    }
+    const create = gitOps.createBranch
+    gitOps.createBranch = async (path, name) => {
+      if (failure === 'branch creation' && path === sm.created[2]?.session.worktreePath) throw new Error('branch unavailable')
+      return create(path, name)
+    }
+    const { event, payload } = await start()
+    assert.deepEqual(calls('mergeNoFf'), [], 'never integrate the rejected first branch on setup failure')
+    assert.equal(event, 'gate_opened')
+    assert.equal(payload.gate.kind, 'escalation')
+    const replacement = sm.created[2].session
+    assert.equal(replacement.destroyed, true)
+    assert.deepEqual(replacement.sends, [])
+    const [node] = mgr.getRunSnapshot(record.runId).run.nodes
+    assert.equal(node.branch, null)
+    assert.equal(node.sessionId, replacement.sessionId)
+    assert.equal(node.worktreePath, replacement.worktreePath)
+    assert.equal(node.planSummary, null)
+    assert.equal(node.resultSummary, null)
+    assert.equal(calls('computeCappedDiff').length, 1)
+    assert.deepEqual(calls('createIntegrationWorktree'), [])
+    const done = waitFor(mgr, ['run_completed', 'gate_opened'])
+    await mgr.resolveGate(record.runId, payload.gate.gateId, { decision: 'approve' })
+    assert.equal((await done).event, 'run_completed')
+    const [first, retry] = calls('createBranch')
+    assert.notEqual(retry.branchName, first.branchName)
+    assert.deepEqual(calls('deleteBranch'), [])
+    assert.deepEqual(calls('mergeNoFf'), [{ branch: retry.branchName, subtaskId: node.nodeId }])
+  })
+}
+
+test('implement attempt: an occupied first choice is left intact', async (t) => {
+  const { record, start, gitOps, calls } = attemptHarness(t, implementDecider())
+  gitOps.branchExists = async (_, name) => ({ exists: name === `chroxy/orch/${record.runId}/${record.subtasks[0].subtaskId}` })
+  assert.equal((await start()).event, 'run_completed')
+  const [{ subtaskId }] = record.subtasks
+  const [{ branchName }] = calls('createBranch')
+  assert.notEqual(branchName, `chroxy/orch/${record.runId}/${subtaskId}`)
+  assert.deepEqual(calls('deleteBranch'), [])
+  assert.deepEqual(calls('mergeNoFf'), [{ branch: branchName, subtaskId }])
 })
 
-test('a failed createBranch at spawn escalates (does not crash the run)', async () => {
-  const { ledger, gitOps, mgr, cleanup } = harness(implementDecider(), { gitOpts: { failCreateBranch: true } })
-  try {
-    const rec = mgr.createRun({ goal: 'Implement', cwd: '/repo', autoApprovePlan: true })
-    const gated = waitFor(mgr, ['gate_opened'])
-    await mgr.startRun(rec.runId)
-    const { payload } = await gated
-    assert.equal(payload.gate.kind, 'escalation')
-    assert.ok(!gitOps.calls.some((c) => c.name === 'mergeNoFf'), 'never attempted a merge without a branch')
-    const done = waitFor(mgr, ['run_completed'])
-    await mgr.resolveGate(rec.runId, payload.gate.gateId, { decision: 'skip' })
-    await done
-    assert.equal(ledger.getRun(rec.runId).status, 'completed')
-  } finally {
-    cleanup()
-  }
+test('implement attempt: audit workers still run without a worktree or branch', async (t) => {
+  const { record, start, gitOps, sm } = attemptHarness(t, implementDecider('audit'))
+  assert.equal((await start()).event, 'run_completed')
+  assert.equal(record.subtasks[0].status, 'done')
+  assert.equal(sm.created[1].session.worktreePath, null)
+  assert.ok(Array.isArray(sm.created[1].session.permissionRules))
+  assert.deepEqual(gitOps.calls, [])
+})
+
+test('implement attempt: a failed createBranch at spawn escalates before briefing and can be skipped', async (t) => {
+  const { mgr, sm, record, start, calls } = attemptHarness(t, implementDecider(), { failCreateBranch: true })
+  const { event, payload } = await start()
+  assert.equal(event, 'gate_opened')
+  assert.equal(payload.gate.kind, 'escalation')
+  assert.deepEqual(sm.created[1].session.sends, [])
+  assert.deepEqual(calls('mergeNoFf'), [])
+  const done = waitFor(mgr, ['run_completed'])
+  await mgr.resolveGate(record.runId, payload.gate.gateId, { decision: 'skip' })
+  await done
+  assert.equal(record.status, 'completed')
 })
 
 test('merge conflict aborts and escalates; skip completes the run', async () => {

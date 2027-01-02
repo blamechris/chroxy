@@ -184,7 +184,7 @@ describe('worktree-gc integration (real git repo)', () => {
 
     const plan = planRepoGc(repo, { kill: fakeKill })
     const reclaimable = plan.items.filter((i) => i.action === 'remove' || i.action === 'prune')
-    const results = applyPlan(repo, { items: reclaimable })
+    const results = applyPlan(repo, { items: reclaimable }, { kill: fakeKill })
 
     // Every reclaim op succeeded.
     assert.ok(results.every((r) => r.ok), `apply results: ${JSON.stringify(results)}`)
@@ -211,7 +211,7 @@ describe('worktree-gc integration (real git repo)', () => {
     assert.equal(existsSync(join(dirtyDead, 'scratch.txt')), true)
   })
 
-  it('#5245: re-locks a worktree when removal fails after planning (preserves lock provenance)', () => {
+  it('#5245: retains the original lock when the worktree changes after planning', () => {
     const cleanDead = addWorktree('clean-dead', { lockReason: `claude agent a1 (pid ${DEAD_PID})` })
     // Plan while clean → action 'remove'.
     const plan = planRepoGc(repo, { kill: fakeKill })
@@ -219,13 +219,13 @@ describe('worktree-gc integration (real git repo)', () => {
     assert.ok(planned, 'clean-dead was planned for GC')
     assert.equal(planned.action, 'remove')
 
-    // TOCTOU: the tree goes dirty AFTER planning, so `git worktree remove`
-    // (no --force) refuses on apply (untracked file).
+    // The apply-time guard must notice an untracked file written after planning.
     writeFileSync(join(cleanDead, 'scratch.txt'), 'became dirty after planning')
 
-    const results = applyPlan(repo, { items: plan.items })
+    const results = applyPlan(repo, { items: plan.items }, { kill: fakeKill })
     const res = results.find((r) => r.path.endsWith('/clean-dead'))
     assert.equal(res.ok, false) // remove failed as expected
+    assert.match(res.error, /untracked/)
 
     // The worktree must be left LOCKED (not silently unlocked), with its
     // dead-pid provenance intact.
@@ -258,18 +258,16 @@ describe('worktree-gc integration (real git repo)', () => {
     assert.equal(existsSync(join(ignoredDead, '.env.local')), true)
   })
 
-  // #5706: absolute-age fallback — a "live" pid whose worktree has been
-  // untouched longer than maxLockAgeMs is treated as a recycled pid.
-  describe('#5706 recycled-pid age fallback', () => {
+  describe('#5706 recycled-pid age diagnostic', () => {
     // Deterministic age: now - mtimeMs(path). With now=1e6 and mtimeMs=0 the age
     // is 1e6ms; maxLockAgeMs=1000 makes any such worktree "stale".
     const STALE = { kill: fakeKill, now: () => 1_000_000, mtimeMs: () => 0, maxLockAgeMs: 1000 }
 
-    it('reclaims a CLEAN worktree whose live pid is stale (recycled)', () => {
+    it('flags a stale live pid but cannot establish writer exit from age', () => {
       addWorktree('live-stale', { lockReason: `claude agent a1 (pid ${LIVE_PID})` })
       const item = planRepoGc(repo, STALE).items.find((i) => i.path.endsWith('/live-stale'))
-      assert.equal(item.action, 'remove')
-      assert.match(item.reason, /recycled pid/)
+      assert.equal(item.action, 'skip')
+      assert.match(item.skipReason, /stale age cannot confirm exit/)
     })
 
     it('still SKIPS a live pid whose worktree is recently touched (age within threshold)', () => {
@@ -280,11 +278,11 @@ describe('worktree-gc integration (real git repo)', () => {
       assert.match(item.skipReason, /live process/)
     })
 
-    it('NEVER reclaims a DIRTY worktree even when the live pid is stale (clean-tree guard wins)', () => {
+    it('NEVER reclaims a DIRTY worktree even when the live pid is stale', () => {
       addWorktree('live-stale-dirty', { lockReason: `claude agent a3 (pid ${LIVE_PID})`, dirty: true })
       const item = planRepoGc(repo, STALE).items.find((i) => i.path.endsWith('/live-stale-dirty'))
       assert.equal(item.action, 'skip')
-      assert.match(item.skipReason, /uncommitted/)
+      assert.match(item.skipReason, /live process/)
     })
 
     it('maxLockAgeMs <= 0 disables the fallback — a stale live pid is still skipped', () => {
@@ -302,13 +300,13 @@ describe('worktree-gc integration (real git repo)', () => {
     })
 
     it('fires only STRICTLY past the threshold — an age of exactly maxLockAgeMs is skipped', () => {
-      // The guard is `ageMs <= maxLockAgeMs` -> skip, so the boundary itself is
-      // NOT reclaimed. Pins the exclusivity claim in planRepoGc's dep comment.
+      // The threshold itself does not trigger the stale age diagnostic.
       addWorktree('live-boundary', { lockReason: `claude agent a5 (pid ${LIVE_PID})` })
       const item = planRepoGc(repo, { kill: fakeKill, now: () => 1_000_000, mtimeMs: () => 999_000, maxLockAgeMs: 1000 })
         .items.find((i) => i.path.endsWith('/live-boundary'))
       assert.equal(item.action, 'skip')
       assert.match(item.skipReason, /live process/)
+      assert.doesNotMatch(item.skipReason, /stale age/)
     })
   })
 
@@ -320,31 +318,43 @@ describe('worktree-gc integration (real git repo)', () => {
 })
 
 describe('worktree-gc unit: applyPlan prune reporting (injected git)', () => {
+  const lockedItem = { path: '/repo/wt/gone', action: 'prune', locked: true, pid: DEAD_PID, lockReason: `agent (pid ${DEAD_PID})` }
+  const gone = {
+    kill: fakeKill,
+    exists: () => false,
+    lstat: () => { throw Object.assign(new Error('gone'), { code: 'ENOENT' }) },
+  }
+  const lockedList = `worktree /repo\n\nworktree ${lockedItem.path}\nHEAD abc\ndetached\nlocked ${lockedItem.lockReason}\n`
+
   it('reports a prune item as failed when its pre-prune unlock fails', () => {
     const calls = []
     const git = (cwd, args) => {
       calls.push(args.join(' '))
+      if (args[1] === 'list') return lockedList
       if (args[0] === 'worktree' && args[1] === 'unlock') {
         const e = new Error('fatal: cannot unlock'); e.code = 1; throw e
       }
       return '' // prune succeeds
     }
-    const results = applyPlan('/repo', {
-      items: [{ path: '/repo/wt/gone', action: 'prune', locked: true }],
-    }, { git })
+    const results = applyPlan('/repo', { items: [lockedItem] }, { ...gone, git })
 
     assert.equal(results.length, 1)
     assert.equal(results[0].ok, false)
     assert.match(results[0].error, /unlock failed/)
+    assert.ok(calls.includes('worktree unlock /repo/wt/gone'))
     // prune still runs (it reclaims any other unlocked dir-gone refs).
     assert.ok(calls.includes('worktree prune'))
   })
 
   it('reports prune ok when unlock+prune both succeed', () => {
-    const git = () => ''
-    const results = applyPlan('/repo', {
-      items: [{ path: '/repo/wt/gone', action: 'prune', locked: true }],
-    }, { git })
+    let list = lockedList
+    const git = (cwd, args) => {
+      if (args[1] === 'list') return list
+      if (args[1] === 'unlock') list = list.replace(`locked ${lockedItem.lockReason}`, 'prunable gone')
+      if (args[1] === 'prune') list = 'worktree /repo\n'
+      return ''
+    }
+    const results = applyPlan('/repo', { items: [lockedItem] }, { ...gone, git })
     assert.equal(results[0].ok, true)
   })
 
@@ -362,7 +372,7 @@ describe('worktree-gc unit: applyPlan prune reporting (injected git)', () => {
     }
     const results = applyPlan('/repo', {
       items: [{ path: '/repo/wt/present', action: 'prune', locked: false }],
-    }, { git })
+    }, { git, exists: () => true })
     assert.equal(results[0].ok, false)
     assert.match(results[0].error, /still present after prune/)
   })
@@ -382,8 +392,11 @@ describe('worktree-gc unit: applyPlan prune reporting (injected git)', () => {
   })
 
   it('falls back to ok (best-effort) when the post-prune re-list fails (#5246)', () => {
+    let pruned = false
     const git = (cwd, args) => {
+      if (args[1] === 'prune') pruned = true
       if (args[0] === 'worktree' && args[1] === 'list') {
+        if (!pruned) return 'worktree /repo\n'
         const e = new Error('fatal: re-list failed'); e.code = 1; throw e
       }
       return '' // prune succeeds
@@ -587,7 +600,7 @@ describe('sweepOrphanChroxyWorktrees (real git repo)', () => {
     rmSync(base, { recursive: true, force: true })
   })
 
-  it('removes a clean orphan, keeps a live session, skips dirty + ignored-only', () => {
+  it('keeps a clean orphan with unknown writer exit, a live session, dirty + ignored-only', () => {
     const orphan = addChroxyWorktree('0000000000000000000000000000aaaa')
     const live = addChroxyWorktree('0000000000000000000000000000bbbb')
     const dirty = addChroxyWorktree('0000000000000000000000000000cccc', { dirty: true })
@@ -598,8 +611,9 @@ describe('sweepOrphanChroxyWorktrees (real git repo)', () => {
       liveSessionIds: new Set(['0000000000000000000000000000bbbb']),
     })
 
-    assert.equal(report.removed.map((p) => basename(p)).includes('0000000000000000000000000000aaaa'), true, 'clean orphan removed')
-    assert.equal(existsSync(orphan), false, 'clean orphan dir gone')
+    assert.deepEqual(report.removed, [])
+    assert.deepEqual(report.skippedError, [{ path: orphan, error: 'writer-exit-unconfirmed' }])
+    assert.equal(existsSync(orphan), true, 'clean orphan retained')
     assert.equal(existsSync(live), true, 'live session worktree untouched')
     assert.equal(existsSync(dirty), true, 'dirty orphan preserved')
     assert.equal(existsSync(ignored), true, 'ignored-only orphan preserved (--ignored guard)')
@@ -621,7 +635,7 @@ describe('sweepOrphanChroxyWorktrees (real git repo)', () => {
     assert.equal(existsSync(userDir), true, 'non-hex-named dir never touched')
     assert.equal(report.removed.map((p) => basename(p)).includes('not-a-chroxy-session-id'), false, 'non-hex dir not removed')
     assert.equal(report.scanned, 1, 'only the hex-named orphan was scanned (non-hex dir filtered before scan)')
-    assert.equal(report.removed.map((p) => basename(p)).includes('0000000000000000000000000000aaaa'), true, 'hex orphan still removed')
+    assert.equal(report.skippedError[0]?.error, 'writer-exit-unconfirmed')
   })
 
   it('skips a dir whose .git cannot be resolved to a repo (no removal)', () => {

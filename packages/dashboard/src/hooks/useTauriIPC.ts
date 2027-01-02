@@ -30,13 +30,16 @@ export interface SetupState {
 
 /** One dependency's found/version probe, as returned by `check_dependencies` (#6787). */
 export interface DependencyStatus {
+  checked?: boolean
   found: boolean
   path?: string | null
   version?: string | null
+  error?: string | null
 }
 
 /** Payload returned by the Rust `check_dependencies` command (#6787). */
 export interface DependencyCheckResult {
+  serverError?: string | null
   node22: DependencyStatus
   cloudflared: DependencyStatus
   claude: DependencyStatus
@@ -213,7 +216,7 @@ export async function getSetupState(): Promise<SetupState | null> {
 }
 
 /**
- * Probe for Node 22, cloudflared, and the `claude` CLI on PATH (#6787).
+ * Probe for a supported Node.js runtime, cloudflared, and the `claude` CLI on PATH (#6787).
  * Used by the first-run wizard's dependency checklist (initial check + the
  * "Re-check" button). Returns `null` outside Tauri.
  */

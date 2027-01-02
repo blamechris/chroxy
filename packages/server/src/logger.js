@@ -26,6 +26,14 @@ import { configPath } from './config-dir.js'
 function defaultLogDir() {
   return configPath('logs')
 }
+/** Daemon and offline readers share the same per-invocation logging settings. */
+export function resolveFileLoggingConfig(config = {}, env = process.env) {
+  return {
+    enabled: env.CHROXY_NO_FILE_LOGGING !== '1',
+    level: config.logLevel || env.CHROXY_LOG_LEVEL || 'info',
+    logDir: config.logDir || env.CHROXY_LOG_DIR || defaultLogDir(),
+  }
+}
 const MAX_LOG_SIZE = 5 * 1024 * 1024  // 5MB
 const MAX_LOG_FILES = 3
 const ROTATION_CHECK_INTERVAL = 100  // check every N writes
@@ -39,6 +47,15 @@ const ROTATION_CHECK_INTERVAL = 100  // check every N writes
 const AUDIT_LOG_NAME = 'chroxy-audit.log'
 const MAX_AUDIT_LOG_SIZE = 10 * 1024 * 1024  // 10MB
 const MAX_AUDIT_LOG_FILES = 4
+
+/** Audit files in append order, including rotations; usable with file logging stopped. */
+export function auditLogPaths(logDir = defaultLogDir()) {
+  const live = join(logDir, AUDIT_LOG_NAME)
+  return [
+    ...Array.from({ length: MAX_AUDIT_LOG_FILES }, (_, i) => live.replace(/\.log$/, `.${MAX_AUDIT_LOG_FILES - i}.log`)),
+    live,
+  ]
+}
 
 // #7162: bounds for the service-manager stdout/stderr capture files
 // (launchd StandardOutPath / systemd StandardOutput=file: / cmd `>>`), which

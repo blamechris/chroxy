@@ -5,7 +5,7 @@
  * enable refuses when the audit log is unwritable; every non-strict-primary caller is
  * refused; a principal cannot authenticate while there is no file-backed audit log.
  */
-import { describe, it, afterEach, mock } from 'node:test'
+import { describe, it, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync, readFileSync, appendFileSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
@@ -17,7 +17,6 @@ import { setLogListener, initFileLogging, closeFileLogging, getAuditLogPath, _se
 import { PrincipalKillSwitch } from '../src/principal-kill-switch.js'
 import { PrincipalStore } from '../src/principal-store.js'
 import { writeDurableFile } from '../src/durable-write.js'
-import { principalAuditor } from '../src/principal-audit.js'
 import { insertPrincipal } from './helpers/principal-store-fixture.js'
 
 class WsServer extends _WsServer {
@@ -96,8 +95,8 @@ describe('kill switch and revoke over a real socket', { skip: !posix }, () => {
   }
   async function adminAndPrincipals(b) {
     const pcs = []
-    for (const t of b.tokens) { server._authFailures.clear(); const c = await open(b.port, { token: t }); await authOk(c); pcs.push(c) }
-    server._authFailures.clear()
+    for (const t of b.tokens) { server._authFailures.clear(); server._principalAuthFailures.clear(); const c = await open(b.port, { token: t }); await authOk(c); pcs.push(c) }
+    server._authFailures.clear(); server._principalAuthFailures.clear()
     const admin = await open(b.port, { token: PRIMARY })
     await authOk(admin)
     return { admin, pcs }
@@ -157,7 +156,7 @@ describe('kill switch and revoke over a real socket', { skip: !posix }, () => {
       await pcs[0].waitClosed()
       assert.equal(pcs[0].closeCode, WS_CLOSE_CREDENTIAL_INVALID)
       assert.equal(pcs[1].closed, false)
-      server._authFailures.clear()
+      server._authFailures.clear(); server._principalAuthFailures.clear()
       const again = await open(b.port, { token: b.tokens[0] })
       assert.deepEqual(await authFail(again), { type: 'auth_fail', reason: 'invalid_token' })
     })
@@ -222,12 +221,12 @@ describe('kill switch and revoke over a real socket', { skip: !posix }, () => {
       const b = await boot()
       const { admin } = await adminAndPrincipals(b)
       await ask(admin, { type: 'principal_admin_disable', all: true })
-      server._authFailures.clear()
+      server._authFailures.clear(); server._principalAuthFailures.clear()
       assert.deepEqual(await authFail(await open(b.port, { token: b.tokens[0] })), { type: 'auth_fail', reason: 'invalid_token' })
       const r = await ask(admin, { type: 'principal_admin_enable', all: true })
       assert.equal(r.ok, true)
       assert.equal(r.durable, true)
-      server._authFailures.clear()
+      server._authFailures.clear(); server._principalAuthFailures.clear()
       await authOk(await open(b.port, { token: b.tokens[0] }))
       assert.equal(new PrincipalKillSwitch({ path: b.switchPath }).isDisabled('agent-1'), false)
       const enabledLine = auditLines().find((l) => l.result === 'enabled')
@@ -287,14 +286,14 @@ describe('kill switch and revoke over a real socket', { skip: !posix }, () => {
 
   describe('shutdown', () => {
     it('closing the server flushes the pending collapsed refusal counts', async () => {
-      const flush = mock.method(principalAuditor, 'flushRejections')
-      try {
-        await boot()
-        assert.equal(flush.mock.callCount(), 0)
-        server.close()
-        server = null
-        assert.equal(flush.mock.callCount(), 1)
-      } finally { flush.mock.restore() }
+      await boot()
+      const principal = { principalId: 'pr-1', label: 'agent-1' }
+      server._principalAuditor.rejected(principal, { action: 'request', requestType: 'input' }, 'tier')
+      server._principalAuditor.rejected(principal, { action: 'request', requestType: 'input' }, 'tier')
+      assert.equal(auditLines().filter((l) => l.collapsed).length, 0)
+      server.close()
+      server = null
+      assert.equal(auditLines().find((l) => l.collapsed)?.count, 1)
     })
   })
 
@@ -328,13 +327,13 @@ describe('kill switch and revoke over a real socket', { skip: !posix }, () => {
   })
 
   describe('principal access requires file-backed logging', () => {
-    it('with file logging off (checked at boot): the token is refused with the opaque failure; no grant path exists', async () => {
+    it('with file logging off (checked at boot): the token is refused with audit_unavailable; no grant path exists', async () => {
       const b = await boot({ logging: false })
       assert.equal(getAuditLogPath(), null)
       const c = await open(b.port, { token: b.tokens[0] })
-      assert.deepEqual(await authFail(c), { type: 'auth_fail', reason: 'invalid_token' })
+      assert.deepEqual(await authFail(c), { type: 'auth_fail', reason: 'audit_unavailable' })
       // positive control: the primary token is unaffected
-      server._authFailures.clear()
+      server._authFailures.clear(); server._principalAuthFailures.clear()
       await authOk(await open(b.port, { token: PRIMARY }))
     })
 
@@ -347,7 +346,7 @@ describe('kill switch and revoke over a real socket', { skip: !posix }, () => {
       await pcs[0].waitClosed()
       assert.equal(pcs[0].closeCode, WS_CLOSE_CREDENTIAL_INVALID)
       initFileLogging({ logDir: join(b.dir, 'logs') })
-      server._authFailures.clear()
+      server._authFailures.clear(); server._principalAuthFailures.clear()
       await authOk(await open(b.port, { token: b.tokens[0] }))
     })
 

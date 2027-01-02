@@ -58,7 +58,7 @@ describe('journal teardown follows canonical session removal', () => {
     dir = mkdtempSync(join(tmpdir(), 'chroxy-journal-rm-'))
     sm = new SessionManager({ skipPreflight: true, maxSessions: 10, stateFilePath: join(dir, 'state.json'), providerType: 'test-journal-removal' })
     const id = sm.createSession({ cwd: '/tmp', provider: 'test-journal-removal' })
-    const fixture = tempPrincipalDir()
+    const fixture = tempPrincipalDir({ audit: true })
     cleanups.push(fixture.cleanup)
     const store = testPrincipalStore(fixture.path)
     const { token } = insertPrincipal(store, { principalId: 'pr-1', label: 'sup', scope: 'observe', constraints: { sessionIds: [id] } })
@@ -80,7 +80,7 @@ describe('journal teardown follows canonical session removal', () => {
     assert.equal(journal._sessions.has(id), true)
     assert.equal(server._principalSubscriptions.size, 1)
     assert.equal(readdirSync(join(dir, 'journal')).length, 2)
-    return { id, messages }
+    return { id, messages, store }
   }
 
   const gone = (id) => {
@@ -131,6 +131,15 @@ describe('journal teardown follows canonical session removal', () => {
     sm.destroySession(id)
     server.broadcast({ type: 'session_destroyed', sessionId: id })
     journal.flush()
+    gone(id)
+  })
+
+  it('shutdown removes a just-revoked journal before the session map clears', async () => {
+    const { id, store } = await boot()
+    server._broadcastToSession(id, { type: 'message', messageType: 'response', content: 'unflushed' })
+    store.revoke({ principalId: 'pr-1' })
+    sm.destroyAll()
+    server.close()
     gone(id)
   })
 

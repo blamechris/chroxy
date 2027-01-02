@@ -885,3 +885,23 @@ test('an overdue urgent send failure does not spin an immediate retry loop', asy
   assert.deepEqual(attempts, ['needs-chris', 'needs-chris', 'finished'])
   assert.deepEqual(f.records('outbox').map(job => job.payload.state), ['needs-chris'])
 })
+
+
+test('declared task and takeover names retain the existing Gmail fallback', async (t) => {
+  const f = fixture(t)
+  const deliveries = []
+  f.start({ enabled: true, ...GMAIL }, () => async (_id, signal) => {
+    deliveries.push(signal)
+    return { outcome: 'accepted' }
+  })
+  for (const origin of ['declared', 'future', undefined, 'explicit', 'project']) {
+    f.entry.nameOrigin = origin
+    f.entry.name = 'Release work'
+    f.advance(1)
+    f.declared('done')
+    await setImmediate()
+  }
+  assert.deepEqual(deliveries.map(signal => signal.sessionName), [
+    'sample-project aaaaaaaa', 'sample-project aaaaaaaa', 'sample-project aaaaaaaa', 'Release work', 'Release work',
+  ])
+})

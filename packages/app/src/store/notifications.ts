@@ -16,6 +16,8 @@ export interface ActivityEntry {
   sessionId: string;
   sessionName: string;
   eventType: SessionNotification['eventType'];
+  /** Older Activity rows only have the completion message. */
+  interrupted?: boolean;
   message: string;
   timestamp: number;
   /** Set for request-scoped events (permission); one row per (requestId, eventType). */
@@ -86,6 +88,7 @@ export const useNotificationStore = create<NotificationState>((set) => ({
         sessionId: notification.sessionId,
         sessionName: notification.sessionName,
         eventType: notification.eventType,
+        ...(notification.interrupted ? { interrupted: true } : {}),
         message: notification.message,
         timestamp: notification.timestamp,
         ...(notification.requestId ? { requestId: notification.requestId } : {}),

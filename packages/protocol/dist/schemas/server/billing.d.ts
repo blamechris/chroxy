@@ -420,6 +420,8 @@ export declare const ServerEvaluatorRewriteSchema: z.ZodObject<{
 export declare const ServerEvaluatorClarifySchema: z.ZodObject<{
     type: z.ZodLiteral<"evaluator_clarify">;
     sessionId: z.ZodString;
+    messageId: z.ZodOptional<z.ZodString>;
+    attempt: z.ZodOptional<z.ZodNumber>;
     originalDraft: z.ZodString;
     clarification: z.ZodString;
     reasoning: z.ZodString;

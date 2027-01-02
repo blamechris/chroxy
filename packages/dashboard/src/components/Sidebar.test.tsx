@@ -3,7 +3,7 @@
  */
 import type React from 'react'
 import { describe, it, expect, vi, afterEach, beforeAll, afterAll } from 'vitest'
-import { render, screen, fireEvent, cleanup } from '@testing-library/react'
+import { render, screen, fireEvent, cleanup, act, within } from '@testing-library/react'
 import * as fs from 'fs'
 import * as path from 'path'
 import { Sidebar, type SidebarProps, type RepoNode } from './Sidebar'
@@ -32,6 +32,7 @@ vi.mock('../store/connection', () => ({
       removeServer: vi.fn(),
       switchServer: vi.fn(),
       sessionStates: mockSessionStates,
+      sessions: makeRepos()[0]!.activeSessions,
     }
     return selector(store)
   },
@@ -104,6 +105,42 @@ function renderSidebar(props: Partial<SidebarProps> = {}) {
 }
 
 describe('Sidebar', () => {
+  it('Needs you identifies the active session without repeating question text or turning crashes into retries', () => {
+    mockSessionStates = {
+      s1: { messages: [{ type: 'prompt', toolUseId: 'q', content: 'Sample question' }], isPlanPending: true },
+      s2: { health: 'crashed' },
+    }
+    const onSessionClick = vi.fn()
+    renderSidebar({ onSessionClick })
+    const list = within(screen.getByRole('navigation', { name: 'Needs you' }))
+    expect(list.getByRole('button', { name: 'Open Backend, Question' })).toHaveAttribute('aria-current', 'true')
+    expect(list.queryByText(/Plan approval/)).toBeNull()
+    expect(list.queryByText(/Sample question/)).toBeNull()
+    fireEvent.click(list.getByRole('button', { name: 'Open Tests, Crashed' }))
+    expect(onSessionClick).toHaveBeenCalledExactlyOnceWith('s2')
+  })
+
+  it('Needs you opens the selected session without touching the tree order or answering, and expires without a frame', () => {
+    vi.useFakeTimers()
+    try {
+      const onSessionClick = vi.fn()
+      const prompt = { id: 'p', type: 'prompt', requestId: 'request', expiresAt: Date.now() + 500 }
+      mockSessionStates = { s2: { messages: [prompt, prompt] } }
+      renderSidebar({ onSessionClick })
+      const list = within(screen.getByRole('navigation', { name: 'Needs you' }))
+      expect(list.getAllByRole('button')).toHaveLength(1)
+      fireEvent.click(list.getByRole('button', { name: 'Open Tests, Permission' }))
+      expect(onSessionClick).toHaveBeenCalledExactlyOnceWith('s2')
+      expect(prompt).not.toHaveProperty('answered')
+      expect(screen.getByTestId('session-item-s1')).toHaveAttribute('aria-selected', 'true')
+      act(() => vi.advanceTimersByTime(500))
+      expect(screen.queryByRole('navigation', { name: 'Needs you' })).toBeNull()
+      expect(screen.getAllByTestId(/^session-item-/).map(n => n.dataset.testid)).toEqual(['session-item-s1', 'session-item-s2'])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it.each([true, false])('#9651: search uses the full conversation history even for a hit outside the visible rows (inUse=%s)', (inUse) => {
     const onResumeSession = vi.fn()
     const onViewConversation = vi.fn()

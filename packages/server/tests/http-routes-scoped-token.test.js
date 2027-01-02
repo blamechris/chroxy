@@ -40,6 +40,7 @@ const ROUTES = [
   { m: 'DELETE', p: '/api/paired-devices', kind: 'refused' },
   { m: 'DELETE', p: '/api/paired-devices/x', kind: 'refused' },
   { m: 'POST', p: '/api/pages', kind: 'refused' },
+  { m: 'POST', p: '/api/worktrees/reclaim', kind: 'refused' },
   { m: 'GET', p: '/api/pages', kind: 'refused' },
   { m: 'DELETE', p: '/api/pages/x', kind: 'refused' },
   { m: 'GET', p: '/api/pool/stats', kind: 'refused' },

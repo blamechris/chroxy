@@ -61,6 +61,7 @@ import {
   settleReplayedDiscardNoticesAtReplayEnd,
   // #7326 — the chip for a truncated / refused / stopped turn (turn-outcome-marker.ts).
   appendTurnOutcomeMarker,
+  isInterruptedResult,
   handleAuthOk as sharedAuthOk,
   parseConnectedClients as sharedParseConnectedClients,
   handleAuthFail as sharedAuthFail,
@@ -1795,6 +1796,13 @@ function truncateInput(input: Record<string, unknown>): string {
 // Session notification helper
 // ---------------------------------------------------------------------------
 
+type SessionNotificationDetails = {
+  tool?: string;
+  description?: string;
+  inputPreview?: string;
+  interrupted?: boolean;
+};
+
 /**
  * Push a notification for a background session event.
  * Deduplicates by (sessionId, eventType) — replaces existing rather than stacking.
@@ -1804,7 +1812,7 @@ function pushSessionNotification(
   eventType: SessionNotification['eventType'],
   message: string,
   requestId?: string,
-  extra?: { tool?: string; description?: string; inputPreview?: string },
+  extra?: SessionNotificationDetails,
 ): void {
   const state = getStore().getState();
   if (sessionId === state.activeSessionId) return;
@@ -1821,6 +1829,7 @@ function pushSessionNotification(
     ...(extra?.tool ? { tool: extra.tool } : {}),
     ...(extra?.description ? { description: extra.description } : {}),
     ...(extra?.inputPreview ? { inputPreview: extra.inputPreview } : {}),
+    ...(extra?.interrupted ? { interrupted: true } : {}),
   };
   getStore().setState((s) => {
     const filtered = s.sessionNotifications.filter(
@@ -3844,11 +3853,12 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       // `historySeq`, which appears only on replayed entries (older daemons).
       const replayedResult = msg.replayed === true || typeof msg.historySeq === 'number';
       // #9241: a turn stopped before any reply is not a success to buzz about.
-      // #10078: nor is a replayed result, a Stop the user asked for, or a stall
-      // the server recovered from (`interrupted`); refused/truncated keep today's buzz.
+      // #10078/#10399: either interruption signal suppresses the buzz, even
+      // when an explicit outcome takes precedence over the flag for notice text.
       if (
         !replayedResult
         && msg.turnOutcome !== 'stopped_before_output'
+        && msg.turnOutcome !== 'interrupted'
         && msg.endedByStop !== true
         && msg.interrupted !== true
       ) hapticSuccess();
@@ -3903,7 +3913,7 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       // #10061: the text follows how the turn ended (null = raise nothing).
       const noticeText = turnCompletionNoticeText(msg.turnOutcome, msg.interrupted, msg.endedByStop);
       if (targetId && sawLiveTurn && noticeText !== null) {
-        pushSessionNotification(targetId, 'completed', noticeText);
+        pushSessionNotification(targetId, 'completed', noticeText, undefined, { interrupted: isInterruptedResult(msg) });
       }
       {
         const effectiveId = (targetId && get().sessionStates[targetId]) ? targetId : get().activeSessionId;
@@ -4933,7 +4943,8 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       const parsed = ServerActivitySnapshotSchema.safeParse(msg);
       if (!parsed.success) return;
       const prev = get().activity;
-      const next = applyActivitySnapshot(prev, parsed.data);
+      const messages = get().sessionStates[parsed.data.sessionId]?.messages ?? [];
+      const next = applyActivitySnapshot(prev, parsed.data, undefined, messages);
       if (next === prev) return;
       set({ activity: next });
       return;
@@ -4948,7 +4959,8 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       const parsed = ServerActivityDeltaSchema.safeParse(msg);
       if (!parsed.success) return;
       const prev = get().activity;
-      const next = applyActivityDelta(prev, parsed.data);
+      const messages = get().sessionStates[parsed.data.sessionId]?.messages ?? [];
+      const next = applyActivityDelta(prev, parsed.data, undefined, messages);
       if (next === prev) return;
       set({ activity: next });
       // #6248 — a delta is a genuine live state change (a background shell /

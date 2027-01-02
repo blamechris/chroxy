@@ -321,6 +321,7 @@ export function loadAndMergeConfig(options, extraOverrides = {}) {
 
   const config = mergeConfig({
     fileConfig,
+    configFilePath: options.config,
     cliOverrides,
     defaults,
     verbose: options.verbose,

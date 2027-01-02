@@ -8,7 +8,7 @@ import { assertAuthorized } from './connection-authority.js'
 import { DeclaredStatusInputSchema, DeclaredStatusSchema, isExplicitNoDecision } from '@chroxy/protocol'
 import { extractDeclaredStatus } from './declared-status.js'
 import { randomBytes } from 'crypto'
-import { statSync, mkdirSync, rmSync, realpathSync } from 'fs'
+import { statSync, mkdirSync, realpathSync, readdirSync } from 'fs'
 import { stat as statAsync } from 'fs/promises'
 import { join, resolve, dirname, basename, isAbsolute } from 'path'
 import { USER_SHELL_PROVIDER, permissionOutcomeForReason } from '@chroxy/protocol'
@@ -22,7 +22,7 @@ import { MonthlyProgrammaticBudgetManager } from './billing-budget.js'
 import { runProviderPreflight, buildBinaryProvenanceOptions, ProviderBinaryNotFoundError, ProviderBinaryQuarantinedError, ProviderBinaryProvenanceError, ProviderBinaryUnsupportedError, ProviderBinaryVersionError, ProviderCredentialMissingError } from './utils/preflight.js'
 import { GIT } from './git.js'
 import { isGitRepoSync } from './utils/git-repo.js'
-import { sweepOrphanChroxyWorktrees, worktreeUnsavedWorkReport, describeUnsavedWork, sanitizeNoticeText } from './worktree-gc.js'
+import { hasWorktreeRetentionMarker, markWorktreeRetained, sweepOrphanChroxyWorktrees, worktreeUnsavedWorkReport, describeUnsavedWork, sanitizeNoticeText } from './worktree-gc.js'
 import { hasPersistedTranscript, readConversationHistoryWithMetaAsync } from './jsonl-reader.js'
 import { resolveTranscriptSource } from './transcript-sources.js'
 import { sanitizeToolInput } from './redaction.js'
@@ -51,6 +51,7 @@ import { permissionDecisionToken } from './permission-scope.js'
 import { ScheduledTaskStore, defaultScheduledTasksPath, isScheduledTaskIdShape } from './scheduled-task-store.js'
 import { createLogger } from './logger.js'
 import { ExternalSessionRegistry, EXTERNAL_SESSION_TTL_MS } from './external-session-registry.js'
+import { worktreeContains, worktreeOverlaps } from './worktree-reclaim.js'
 
 /** Cap on remembered conversation ids of destroyed managed sessions (#9529). */
 export const RETIRED_CONVERSATION_ID_MAX = 1000
@@ -416,10 +417,18 @@ export class ProviderModelNotSupportedError extends SessionError {
   }
 }
 
-// A fresh worktree is named after its session. The async error can reach
-// other subscribers, so identify the folder without sending a host path.
-function startFailureWithWorktree(message, sessionId) {
-  return `${message}\nChroxy skipped worktree removal. Check folder ${sessionId} in the host's Chroxy worktrees directory.`
+// Keep the original provider error (including its type and code) when writable.
+function startFailureWithWorktree(err, hint) {
+  const message = `${err?.message || String(err)}\n${hint}`
+  if (err instanceof Error) {
+    try {
+      err.message = message
+      if (err.message === message) return err
+    } catch { /* Read-only error: preserve the cause instead. */ }
+  }
+  const failure = new Error(message, { cause: err })
+  if (err?.code != null) failure.code = err.code
+  return failure
 }
 
 /**
@@ -429,10 +438,6 @@ function startFailureWithWorktree(message, sessionId) {
 function defaultWorktreeBase() {
   return configPath('worktrees')
 }
-
-// #10423: key by the entry, not its mutable provider, worktree path or reusable id.
-// A provider can still write after destroy() returns, even if status looked clean.
-const retainedOnAutomaticClose = new WeakSet()
 
 /**
  * Manages the lifecycle of multiple CLI sessions.
@@ -1058,6 +1063,7 @@ export class SessionManager extends EventEmitter {
     // #7552: null when container environments are disabled — every call site
     // is optional-chained rather than branched.
     this._environmentManager = environmentManager || null
+    if (environmentManager) environmentManager.assertWorktreeAvailable = cwd => this._assertWorktreeNotReclaiming({ cwd, mount: true })
 
     // Session defaults
     // null = no limit (the default); a positive number is an opt-in cap.
@@ -2062,11 +2068,12 @@ export class SessionManager extends EventEmitter {
    *   ProviderClass: Function,
    *   worktreePath: (string|null),
    *   worktreeRepoDir: (string|null),
+   *   worktreeOrigin: (string|null),
    *   presetDescriptor: (object|null),
    *   effectiveSessionPreamble: (string|undefined),
    * }} the validated create plan.
    */
-  _resolveCreateSessionPlan({ name, cwd, model, permissionMode, nativeResume, provider, connectionId, restoredAgentConnection, worktree, restoreWorktreePath, restoreWorktreeRepoDir, onMissingWorktreeRecreated, sessionPreamble, preserveId, resumeSessionId, isRestore = false, restorePermissionMode = false, allowAuto = true, modelSource = 'explicit', nameIdempotencyKey, successorOf } = {}) {
+  _resolveCreateSessionPlan({ name, cwd, model, permissionMode, nativeResume, provider, connectionId, restoredAgentConnection, worktree, restoreWorktreePath, restoreWorktreeRepoDir, restoreWorktreeOrigin, onMissingWorktreeRecreated, sessionPreamble, preserveId, resumeSessionId, isRestore = false, restorePermissionMode = false, allowAuto = true, modelSource = 'explicit', nameIdempotencyKey, successorOf } = {}) {
     if (this.maxSessions != null && this._sessions.size >= this.maxSessions) {
       log.error(`Cannot create session: limit reached ${formatSessionCount(this._sessions.size, this.maxSessions)}`)
       throw new SessionLimitError(this.maxSessions)
@@ -2263,15 +2270,15 @@ export class SessionManager extends EventEmitter {
     let resolvedCwd = baseCwd
     let worktreePath = null
     let worktreeRepoDir = null
+    let worktreeOrigin = null
     if (restoreWorktreePath) {
       // #5310 (WP-0.4) — restore path: REBIND to the worktree this session
       // already owns instead of creating a new one. Worktree dirs under
       // ~/.chroxy/worktrees/<id> survive a daemon restart, so recreating would
       // fail ("already exists") and — worse — without rebinding, the restored
-      // entry carries worktreePath:null and never GCs the dir on destroy
-      // (orphan accrual) and reports isolation:'none'. The original repo dir
+      // entry carries worktreePath:null and reports isolation:'none'. The original repo dir
       // can't be derived from the persisted cwd (which IS the worktree), so it
-      // is persisted + threaded through here for `git worktree remove`.
+      // is persisted for recovery.
       //
       // #8856: if the worktree dir was deleted out from under us (the agent
       // removed its own cwd, or `chroxy worktree gc`), it is recreated below
@@ -2279,15 +2286,8 @@ export class SessionManager extends EventEmitter {
       // restore whose Retry could never succeed, because nothing put the
       // directory back.
       //
-      // SECURITY (#5310 review): restoreWorktreePath is read from the on-disk
-      // state file and later becomes a recursive-deletion target in
-      // _removeWorktree (git worktree remove, then an rmSync -rf fallback). A
-      // corrupted or tampered state file could otherwise point it at an
-      // arbitrary directory and have destroySession() delete it. Worktree dirs
-      // are always created deterministically at join(base, sessionId), so a
-      // restored path that doesn't resolve to exactly that is rejected: we
-      // safe-degrade to a non-worktree session (worktreePath stays null ⇒ no
-      // deletion target) and log loudly, rather than rebind an unsafe path.
+      // #5310: bind only the deterministic per-session directory. The sibling
+      // retention marker and the recovery path both rely on this invariant.
       const expectedWorktreeDir = resolve(join(this._worktreeBase || defaultWorktreeBase(), sessionId))
       if (resolve(restoreWorktreePath) === expectedWorktreeDir) {
         if (missingRestoreWorktree) {
@@ -2299,6 +2299,8 @@ export class SessionManager extends EventEmitter {
         // here but fails on disk, so the provider would get a dead cwd.
         worktreePath = expectedWorktreeDir
         worktreeRepoDir = restoreWorktreeRepoDir || null
+        // A rebuilt worktree links to whatever repository is there now, so the saved origin no longer applies.
+        worktreeOrigin = missingRestoreWorktree ? null : restoreWorktreeOrigin || null
         resolvedCwd = expectedWorktreeDir
       } else {
         if (missingRestoreWorktree) {
@@ -2314,11 +2316,12 @@ export class SessionManager extends EventEmitter {
       // (A restored worktree, rebound or recreated below, is at the path checked above.)
       const worktreeDenial = claudeConfigDirCwdDenial(worktreeDir)
       if (worktreeDenial) throw new SessionDirectoryError(worktreeDenial, worktreeDir)
-      this._addDetachedWorktree(baseCwd, worktreeDir)
+      worktreeRepoDir = baseCwd
+      worktreeOrigin = realpathSync.native(baseCwd)
+      this._addDetachedWorktree(worktreeRepoDir, worktreeDir)
 
       resolvedCwd = worktreeDir
       worktreePath = worktreeDir
-      worktreeRepoDir = baseCwd
       log.info(`Created worktree for session ${sessionId} at ${worktreeDir}`)
     }
 
@@ -2406,6 +2409,7 @@ export class SessionManager extends EventEmitter {
       ProviderClass,
       worktreePath,
       worktreeRepoDir,
+      worktreeOrigin,
       recreatedMissingWorktree: missingRestoreWorktree && worktreePath !== null,
       presetDescriptor,
       effectiveSessionPreamble,
@@ -2508,7 +2512,9 @@ export class SessionManager extends EventEmitter {
    *   snapshot before provider construction/start can fail and leave the checkout behind.
    * @returns {string} sessionId
    */
-  createSession({ name, nameOrigin, cwd, model, permissionMode, preferredPermissionMode, resumeSessionId, takeoverAccounting, nativeResume, takeoverThreadId, conversationPersisted, provider, connectionId, restoredAgentConnection, worktree, restoreWorktreePath, restoreWorktreeRepoDir, onMissingWorktreeRecreated, sandbox, codexSandbox, environmentId, containerId, containerUser, containerCliPath, promptEvaluator, promptEvaluatorSkipPattern, chroxyContextHint, sessionPreamble, stdinForwardingDisabled, disabledMcpServers, bootedModel, messageCounter, skipPermissions, agentCommId, metadata = null, skipPersist = false, preserveId, isRestore = false, bootRestore = false, restorePermissionMode = false, allowAuto = true, modelSource, nameIdempotencyKey, successorOf } = {}) {
+  createSession({ name, nameOrigin, cwd, model, permissionMode, preferredPermissionMode, resumeSessionId, takeoverAccounting, nativeResume, takeoverThreadId, conversationPersisted, provider, connectionId, restoredAgentConnection, worktree, restoreWorktreePath, restoreWorktreeRepoDir, restoreWorktreeOrigin, onMissingWorktreeRecreated, sandbox, codexSandbox, environmentId, containerId, containerUser, containerCliPath, promptEvaluator, promptEvaluatorSkipPattern, chroxyContextHint, sessionPreamble, stdinForwardingDisabled, disabledMcpServers, bootedModel, messageCounter, skipPermissions, agentCommId, metadata = null, skipPersist = false, preserveId, isRestore = false, bootRestore = false, restorePermissionMode = false, allowAuto = true, modelSource, nameIdempotencyKey, successorOf } = {}) {
+    this._assertWorktreeNotReclaiming({ cwd: cwd || this._defaultCwd, restoreWorktreePath, preserveId })
+    this._assertWorktreeNotReclaiming({ cwd: environmentId ? this._environmentManager?.getHostMountCwd?.(environmentId) : null })
     // #6036 — front-half SRP extraction: preflight + isolation + provider/preset
     // resolution (incl. the limit guard, cwd check, id/name, #2962 preflight,
     // #5985 user-shell gate, #3403 model fallback, worktree create/restore, and
@@ -2531,6 +2537,7 @@ export class SessionManager extends EventEmitter {
       worktree,
       restoreWorktreePath,
       restoreWorktreeRepoDir,
+      restoreWorktreeOrigin,
       onMissingWorktreeRecreated,
       sessionPreamble,
       preserveId,
@@ -2551,6 +2558,7 @@ export class SessionManager extends EventEmitter {
       ProviderClass,
       worktreePath,
       worktreeRepoDir,
+      worktreeOrigin,
       presetDescriptor,
       effectiveSessionPreamble,
       connectionResolution,
@@ -2808,18 +2816,20 @@ export class SessionManager extends EventEmitter {
       session,
       name: sessionName,
       // A display title alone cannot distinguish a chosen name from a prompt preview.
-      nameOrigin: nameAllocation ? 'project' : (['explicit', 'project', 'prompt'].includes(nameOrigin) ? nameOrigin : null),
+      nameOrigin: nameAllocation ? 'project' : (['declared', 'explicit', 'project', 'default', 'prompt'].includes(nameOrigin) ? nameOrigin
+        : (!isRestore && !name && !successorOf ? 'default' : null)),
       cwd: resolvedCwd,
       provider: resolvedProvider,
       permissionModeFallback,
       agentConnection,
       createdAt: Date.now(),
       worktreePath,
-      // Original repo dir needed for `git worktree remove` during cleanup.
+      // Original repo dir needed to recover a missing worktree.
       // #5310: set in both the create and restore-rebind branches above so it
       // survives a restart (was `worktreePath ? baseCwd : null`, which on
       // restore wrongly resolved to the worktree dir / null).
       worktreeRepoDir,
+      worktreeOrigin,
       _recreatedMissingWorktree: plan.recreatedMissingWorktree,
       isolation: resolvedIsolation,
       sandbox: Boolean(resolvedSandbox),
@@ -2912,6 +2922,8 @@ export class SessionManager extends EventEmitter {
     this._timeoutManager.touchActivity(sessionId)
     this._wireSessionEvents(sessionId, session)
 
+    // Use the original plan even if a delayed start changes the live entry.
+    const freshWorktree = Boolean(worktreePath && !isRestore && !restoreWorktreePath)
     try {
       const result = session.start()
       // Guard: if start() returns a thenable, catch async rejections (#1141).
@@ -2966,7 +2978,7 @@ export class SessionManager extends EventEmitter {
           // down the NEW entry.
           if (this._sessions.get(sessionId) === entry) {
             try {
-              this._handleAsyncStartFailure(sessionId, err)
+              this._handleAsyncStartFailure(sessionId, err, freshWorktree)
             } catch (handlerErr) {
               log.error(`Async start() failure handler threw for session ${sessionId}: ${handlerErr?.stack || handlerErr}`)
             }
@@ -3003,8 +3015,7 @@ export class SessionManager extends EventEmitter {
       }
     } catch (err) {
       // Clean up phantom session on start() failure (Guardian FM-03)
-      const keepFreshWorktree = worktreePath && !isRestore && !restoreWorktreePath
-      if (keepFreshWorktree) this._rememberFailedStartWorktree(sessionId, entry)
+      const hint = freshWorktree && this._retainFailedStartWorktree(sessionId, entry)
       // Mirror destroySession() teardown order: detach listeners before destroy
       session.removeAllListeners()
       session.on('error', () => {})
@@ -3016,12 +3027,7 @@ export class SessionManager extends EventEmitter {
       this._cleanupSessionMaps(sessionId)
       // #10426: even a newly created worktree can contain provider writes.
       // Keep restore errors unchanged for the existing retry path (#5310).
-      if (keepFreshWorktree) {
-        const failure = new Error(startFailureWithWorktree(err?.message || String(err), sessionId), { cause: err })
-        if (err?.code) failure.code = err.code
-        throw failure
-      }
-      throw err
+      throw hint ? startFailureWithWorktree(err, hint) : err
     }
 
     log.info(`Created session ${sessionId} "${sessionName}" ${formatSessionCount(this._sessions.size, this.maxSessions)}`)
@@ -3054,12 +3060,23 @@ export class SessionManager extends EventEmitter {
     return sessionId
   }
 
-  // Preserve the same isolation bookkeeping as _removeWorktree, but before
-  // provider teardown can change the metadata. Never inspect or remove files.
-  _rememberFailedStartWorktree(sessionId, entry) {
-    if (!sessionRunsIsolated(entry)) return
-    try { this._rememberGitBoundary(entry) } catch (err) {
-      log.warn(`Could not register worktree for isolated session ${sessionId}: ${err.message}`)
+  // A provider can write before rejecting or after destroy() returns. Pin the
+  // decision even for a listener that calls destroySession itself (#10426).
+  _retainFailedStartWorktree(sessionId, entry) {
+    entry._retainWorktreeOnStartFailure = true
+    if (sessionRunsIsolated(entry)) {
+      try { this._rememberGitBoundary(entry) } catch (err) {
+        log.warn(`Could not register worktree for isolated session ${sessionId}: ${err.message}`)
+      }
+    }
+    // The failure may reach other subscribers. Give only the relative folder.
+    const location = `folder ${sessionId} in the host's Chroxy worktrees directory`
+    try {
+      this._markWorktreeRetained(sessionId)
+      return `Chroxy skipped worktree removal. Check ${location}.`
+    } catch {
+      log.warn(`Could not confirm worktree retention after startup failed for session ${sessionId}`)
+      return `Chroxy skipped worktree removal but could not confirm durable retention. Back up any work in ${location}.`
     }
   }
 
@@ -3072,17 +3089,17 @@ export class SessionManager extends EventEmitter {
    * but keep the worktree in case the provider wrote files (#10426).
    *
    * For a RESTORED session, destroySession() would erase the restored history
-   * AND remove the pre-existing worktree it rebound to (losing uncommitted work
-   * and making the #2954 retry unrecoverable). So instead snapshot the entry
+   * and drop its binding to the existing checkout. Instead snapshot the entry
    * into a failed-restore payload — which serializeState() writes back to disk,
    * preserving history + worktree binding for a future retry — tear down only
    * the live (dead) provider, and surface session_restore_failed so the client
    * shows the "needs attention" / retry affordance.
    * @param {string} sessionId
    * @param {Error} err - The rejection from start()
+   * @param {boolean} freshWorktree - This start created a new worktree.
    * @private
    */
-  _handleAsyncStartFailure(sessionId, err) {
+  _handleAsyncStartFailure(sessionId, err, freshWorktree) {
     const entry = this._sessions.get(sessionId)
     // Already gone — destroyed elsewhere (e.g. a concurrent destroySession or a
     // respawn_exhausted teardown) before this rejection landed. Nothing to do.
@@ -3093,22 +3110,28 @@ export class SessionManager extends EventEmitter {
     if (!entry._isRestore) {
       // #5731: surface the failure while subscribers can still see the session.
       // Pin retention before listeners or teardown can change the worktree.
-      if (err && !err.code) err.code = 'START_FAILED'
-      retainedOnAutomaticClose.add(entry)
-      try {
-        if (entry.worktreePath) this._rememberFailedStartWorktree(sessionId, entry)
-        this.emit('session_create_failed', {
-          sessionId,
-          name: entry.name,
-          provider: entry.provider || this._providerType,
-          cwd: entry.cwd,
-          model: entry.session?.model || null,
-          errorCode: err?.code || 'START_FAILED',
-          errorMessage: entry.worktreePath ? startFailureWithWorktree(message, sessionId) : message,
-        })
+      const hint = freshWorktree && this._retainFailedStartWorktree(sessionId, entry)
+      if (err && !err.code) {
+        try { err.code = 'START_FAILED' } catch { /* The event still carries the fallback code. */ }
+      }
+      const notify = () => this.emit('session_create_failed', {
+        sessionId,
+        name: entry.name,
+        provider: entry.provider || this._providerType,
+        cwd: entry.cwd,
+        model: entry.session?.model || null,
+        errorCode: err?.code || 'START_FAILED',
+        errorMessage: hint ? `${message}\n${hint}` : message,
+      })
+      if (!freshWorktree) {
+        notify()
         if (this._sessions.get(sessionId) === entry) this.destroySession(sessionId, { archive: false })
+        return
+      }
+      try {
+        notify()
       } finally {
-        retainedOnAutomaticClose.delete(entry)
+        if (this._sessions.get(sessionId) === entry) this.destroySession(sessionId, { archive: false, retainWorktree: true })
       }
       return
     }
@@ -3367,15 +3390,11 @@ export class SessionManager extends EventEmitter {
   }
 
   /**
-   * Remove a git worktree, logging errors non-fatally.
-   * @param {string} worktreePath - Absolute path to the worktree directory
-   * @param {string} repoDir - The original git repo directory (needed for git context)
-   * @param {string} sessionId - Used for log messages only
-   * @param {{ force?: boolean }} [options] - Keep the worktree if Git refuses a guarded removal.
+   * Final disposition for callers without an explicit retain decision.
+   * Session teardown requests shutdown but never confirms writer exit. Even a
+   * strict clean check here could miss a later write. No force or rm fallback.
    */
-  _removeWorktree(worktreePath, repoDir, sessionId, { force = true, entry } = {}) {
-    if (retainedOnAutomaticClose.has(entry)) return
-    // Provider teardown may finish asynchronously; keep its files until then.
+  _removeWorktree(worktreePath, repoDir, sessionId, { entry } = {}) {
     if (sessionRunsIsolated(entry)) {
       try { rememberSessionGitBoundary({ ...entry, worktreePath }) } catch (err) {
         log.warn(`Could not register worktree for isolated session ${sessionId}: ${err.message}`)
@@ -3383,10 +3402,6 @@ export class SessionManager extends EventEmitter {
       log.info(`Kept worktree for isolated session ${sessionId}; host git cleanup is unavailable`)
       return
     }
-    this._removeWorktreeFiles(worktreePath, repoDir, sessionId, force)
-  }
-
-  _removeWorktreeFiles(worktreePath, repoDir, sessionId, force) {
     try {
       assertHostGitAllowed(worktreePath)
       assertHostGitAllowed(repoDir)
@@ -3394,40 +3409,57 @@ export class SessionManager extends EventEmitter {
       log.warn(`Kept worktree for session ${sessionId}: ${err.message}`)
       return
     }
-    // With the original repository gone, only the owned directory remains.
-    try { statSync(repoDir) } catch (err) {
-      if (err.code === 'ENOENT' && force) {
-        try { rmSync(worktreePath, { recursive: true, force: true }) } catch {}
-        return
-      }
-    }
-    let gitArgs
-    try { gitArgs = this._lifecycleGitArgs(repoDir) } catch (err) {
-      log.warn(`Kept worktree for session ${sessionId}: ${err.message}`)
+    if (hasWorktreeRetentionMarker(worktreePath)) {
+      log.info(`Kept worktree for session ${sessionId}; retention marker present or unreadable`)
       return
     }
-    try {
-      const args = [...gitArgs, '-C', repoDir, 'worktree', 'remove']
-      if (force) args.push('--force')
-      args.push(worktreePath)
-      execFileSync(GIT, args, {
-        stdio: ['pipe', 'pipe', 'pipe'],
-        encoding: 'utf-8',
-      })
-      log.info(`Removed worktree for session ${sessionId}: ${worktreePath}`)
-      return
-    } catch (err) {
-      if (!force) {
-        log.warn(`Kept worktree for session ${sessionId} after Git refused removal: ${err?.stderr?.trim() || err?.message || String(err)}`)
-        return
+    log.info(`Kept worktree for session ${sessionId}; writer exit unconfirmed`)
+  }
+
+  _assertWorktreeNotReclaiming({ cwd, restoreWorktreePath, preserveId, mount = false }) {
+    const base = this._worktreeBase || defaultWorktreeBase()
+    for (const path of [cwd, restoreWorktreePath]) {
+      if (typeof path !== 'string') continue
+      // Interrupted removers must never receive new session work, after restart too.
+      let names
+      try { names = readdirSync(base) } catch { names = [] }
+      for (const name of names.filter(n => /^\.removing-[a-f0-9]{32}$/.test(n))) {
+        if ((mount ? worktreeOverlaps : worktreeContains)(resolve(base, name), path, { creation: true })) {
+          throw new WorktreeError(`Interrupted worktree removal at ${name} in the worktrees folder. Manual recovery required.`)
+        }
       }
-      log.warn(`git worktree remove failed for session ${sessionId}, falling back to direct removal: ${err?.stderr?.trim() || err?.message || String(err)}`)
     }
+    for (const [id, path] of this._reclaimingWorktrees || []) {
+      if (id === preserveId || (mount ? worktreeOverlaps : worktreeContains)(path, cwd, { creation: true }) || worktreeContains(path, restoreWorktreePath, { creation: true })) {
+        throw new WorktreeError('This worktree is being reclaimed. Try again after it finishes.')
+      }
+    }
+  }
+
+  worktreeInUse(id, path) {
+    // Do not use getSession(): it hides closing sessions. Failed restores
+    // reserve their saved folder, including a differently named session's cwd.
+    if (this._sessions.has(id) || this._failedRestores.has(id)) return true
+    const entries = [...this._sessions.values(), ...[...this._failedRestores.values()].map(e => e.saved),
+      ...(this._externalSessions?.getSessions() || [])]
+    if (this.scheduledTaskStore?.unreadableCount()) throw new Error('Scheduled tasks are unreadable. Folder kept.')
+    if (this.scheduledTaskStore?.list().some(task => worktreeContains(path, task.target?.cwd))) return true
+    return this._environmentManager?.usesWorktree?.(path) || entries.some(e =>
+      [e?.cwd, e?.worktreePath, e?.environmentCwd, e?.session?.cwd].some(p => worktreeContains(path, p)))
+  }
+
+  async withWorktreeReclaimLock(id, action) {
+    this._reclaimingWorktrees ||= new Map()
+    if (this._reclaimingWorktrees.has(id)) throw new Error('Another worktree check or removal is running. Try again later.')
+    // Reserve before even waiting for restore/destroy's mutex.
+    this._reclaimingWorktrees.set(id, resolve(this._worktreeBase || defaultWorktreeBase(), id))
+    let release
     try {
-      rmSync(worktreePath, { recursive: true, force: true })
-      log.info(`Removed worktree directory for session ${sessionId}: ${worktreePath}`)
-    } catch (err) {
-      log.error(`Failed to remove worktree directory ${worktreePath}: ${err.message}`)
+      release = await this._locks.acquire(id)
+      return await action()
+    } finally {
+      this._reclaimingWorktrees.delete(id)
+      release?.()
     }
   }
 
@@ -3727,7 +3759,7 @@ export class SessionManager extends EventEmitter {
       const data = {
         type: 'system',
         content: `${label} was deleted, but this session was kept open instead of being closed, because its worktree holds unsaved work: ${what}. ` +
-          'It is an ordinary session now and nothing has been removed. Review the worktree, then close the session yourself to remove it.',
+          'It is an ordinary session now and nothing has been removed. Review the worktree, then close the session yourself when ready.',
         timestamp: Date.now(),
       }
       this._recordHistory(sessionId, 'message', data)
@@ -3978,16 +4010,20 @@ export class SessionManager extends EventEmitter {
     if (!live._pendingDestroys) live._destroying = false
   }
 
+  _markWorktreeRetained(sessionId) {
+    markWorktreeRetained(this._worktreeBase || defaultWorktreeBase(), sessionId)
+  }
+
   /**
    * Destroy a session with mutation lock.
    * Sets _destroying immediately (before lock acquisition) so concurrent
    * getSession() calls see the session as unavailable right away.
    * @param {string} sessionId
-   * @param {{ archiveReason?: string, archive?: boolean, requireCleanWorktree?: boolean, isAuthorized?: () => boolean }} [opts]
+   * @param {{ archiveReason?: string, archive?: boolean, requireCleanWorktree?: boolean, retainOnClose?: boolean, onWorktreeRetained?: () => void, isAuthorized?: () => boolean }} [opts]
    * @returns {Promise<boolean>}
    */
   async destroySessionLocked(sessionId, opts) {
-    const { isAuthorized, ...destroyOpts } = opts || {}
+    const { isAuthorized, retainOnClose, onWorktreeRetained, ...destroyOpts } = opts || {}
     const entry = this._sessions.get(sessionId)
     if (entry) {
       entry._destroying = true
@@ -3996,7 +4032,29 @@ export class SessionManager extends EventEmitter {
     const release = await this._locks.acquire(sessionId)
     try {
       assertAuthorized(isAuthorized)
-      if (destroyOpts.requireCleanWorktree && this.hasUnsavedWorktreeWork(sessionId)) {
+      const live = this._sessions.get(sessionId)
+      if (retainOnClose && live?.worktreePath) {
+        if (sessionRunsIsolated(live)) {
+          try { this._rememberGitBoundary(live) } catch (err) {
+            log.warn(`Could not register worktree for isolated session ${sessionId}: ${err.message}`)
+          }
+        } else {
+          // These checks identify possible work, even in a clean sparse checkout.
+          // They allow retention only. Any known change still keeps the session open.
+          const report = this.unsavedWorktreeWork(sessionId)
+          if (report?.has && (!report.kinds.length || !report.kinds.every(kind =>
+            ['unreadable', 'hidden-index', 'submodule'].includes(kind)))) {
+            throw new SessionError('The session worktree contains local work.', 'UNSAVED_WORKTREE_WORK')
+          }
+        }
+        // Even a clean snapshot precedes provider teardown, which does not
+        // confirm writer exit. Pin the decision before anything can change.
+        try { this._markWorktreeRetained(sessionId) } catch {
+          throw new SessionError('Could not confirm worktree retention.', 'WORKTREE_RETENTION_FAILED')
+        }
+        destroyOpts.retainWorktree = true
+        onWorktreeRetained?.()
+      } else if (destroyOpts.requireCleanWorktree && this.hasUnsavedWorktreeWork(sessionId)) {
         throw new SessionError('The session worktree contains unsaved work or could not be checked.', 'UNSAVED_WORKTREE_WORK')
       }
       return this.destroySession(sessionId, opts === undefined ? undefined : destroyOpts)
@@ -4165,17 +4223,19 @@ export class SessionManager extends EventEmitter {
    * throws and never blocks the teardown.
    *
    * @param {string} sessionId
-   * @param {{ archiveReason?: string, archive?: boolean }} [opts]
+   * @param {{ archiveReason?: string, archive?: boolean, requireCleanWorktree?: boolean, retainWorktree?: boolean }} [opts]
    *   `archiveReason` labels the archive row (default 'closed'); `archive: false`
    *   skips archiving (a session that never started has nothing worth keeping).
    * @returns {boolean}
    */
-  destroySession(sessionId, { archiveReason = 'closed', archive = true, requireCleanWorktree = false } = {}) {
+  destroySession(sessionId, { archiveReason = 'closed', archive = true, retainWorktree = false } = {}) {
     const entry = this._sessions.get(sessionId)
     if (!entry) {
       log.error(`Cannot destroy: session ${sessionId} not found`)
       return false
     }
+    // A session_create_failed listener may initiate teardown before we do.
+    retainWorktree ||= entry._retainWorktreeOnStartFailure
     if (archive !== false && entry.session?.constructor?.isUserShell !== true) {
       this._rememberConversationMode(entry)
       this._queueLiveEntryForArchive(sessionId, entry, archiveReason)
@@ -4210,8 +4270,10 @@ export class SessionManager extends EventEmitter {
       this._releaseDestroyMark(sessionId)
       throw err
     }
-    if (entry.worktreePath) {
-      this._removeWorktree(entry.worktreePath, entry.worktreeRepoDir, sessionId, { force: !requireCleanWorktree, entry })
+    if (retainWorktree) {
+      log.info(`Kept worktree for session ${sessionId}`)
+    } else if (entry.worktreePath) {
+      this._removeWorktree(entry.worktreePath, entry.worktreeRepoDir, sessionId, { entry })
     }
     log.info(`Destroyed session ${sessionId} "${entry.name}" ${formatSessionCount(this._sessions.size, this.maxSessions)}`)
     // #5985 audit — close the user-shell trail opened at create. Exit code is
@@ -4324,10 +4386,7 @@ export class SessionManager extends EventEmitter {
       // serialized as live above, and on the next start restoreState() rebinds
       // it to this exact worktree dir (#5310). Deleting it now orphaned the
       // restore — the worktree session came back pointing at a directory that
-      // no longer existed, losing any uncommitted work in it. Worktree removal
-      // belongs only in destroySessionLocked() (the explicit per-session
-      // destroy). Orphan worktrees from sessions that DON'T come back are
-      // swept at boot — see worktree-gc (P1-7 follow-up).
+      // no longer existed, losing any uncommitted work in it.
       // #5985 audit — user-shells are non-persisted, so a live shell at
       // shutdown is torn down here (not via destroySession); close its trail.
       if (entry.session?.constructor?.isUserShell === true) {
@@ -4576,11 +4635,12 @@ export class SessionManager extends EventEmitter {
         // #5310 (WP-0.4) — persist the worktree binding so a restored session
         // rebinds to its existing worktree (rather than losing it). worktreePath
         // is also the session's cwd, but worktreeRepoDir (the ORIGINAL repo,
-        // needed for `git worktree remove`) is NOT derivable from cwd, so both
+        // needed for recovery) is NOT derivable from cwd, so both
         // must round-trip. Null for non-worktree sessions; older state files
         // (pre-#5310) restore as null → treated as a non-worktree session.
         worktreePath: entry.worktreePath || null,
         worktreeRepoDir: entry.worktreeRepoDir || null,
+        worktreeOrigin: entry.worktreeOrigin || null,
         // Current disappearance only; observing the directory again resets it.
         ...(entry.worktreePath ? { worktreeLossWarned: entry._worktreeLossWarned === entry.worktreePath } : {}),
         // #7561: persist the container binding so an environment-backed session
@@ -4929,6 +4989,9 @@ export class SessionManager extends EventEmitter {
         : undefined,
       restoreWorktreeRepoDir: typeof saved.worktreeRepoDir === 'string' && saved.worktreeRepoDir.length > 0
         ? saved.worktreeRepoDir
+        : undefined,
+      restoreWorktreeOrigin: typeof saved.worktreeOrigin === 'string' && saved.worktreeOrigin.length > 0
+        ? saved.worktreeOrigin
         : undefined,
       // Recreation ends the incident even if provider construction/start fails.
       // Rearm the parked snapshot now; suppress an already delivered notice only
@@ -5394,8 +5457,7 @@ export class SessionManager extends EventEmitter {
     // user never fixes) otherwise re-fails + re-persists on EVERY boot, growing
     // _failedRestores + session-state.json without bound (an entry otherwise
     // leaves only on a user retry/discard, which may never come). Runs BEFORE the
-    // flush (so the prune lands on disk) and BEFORE the worktree sweep (so a
-    // pruned session's worktree is reclaimed too).
+    // flush (so the prune lands on disk) and before reporting orphan worktrees.
     this._pruneStaleFailedRestores()
 
     // Now that history and budget are reseeded, flush once so the on-disk
@@ -5409,8 +5471,7 @@ export class SessionManager extends EventEmitter {
     // orphaned chroxy session worktrees — dirs under the worktree base whose
     // session id is no longer live (left by a SIGKILL / crash / dropped state
     // file; P0-3 stopped deleting them on clean shutdown, so they accrue). Opt-in
-    // and clean-tree-guarded (never deletes uncommitted/untracked/ignored work);
-    // best-effort so a GC hiccup never affects boot.
+    // and report-only because a missing session cannot prove writer exit.
     if (this._sweepOrphanWorktrees) {
       try {
         // The live set MUST include FAILED-restore sessions: those are kept in
@@ -6222,7 +6283,7 @@ export class SessionManager extends EventEmitter {
     if (locator === false) {
       return { code: 'ARCHIVE_RESTORE_LOCATOR_MISSING', message: 'This session recorded no provider conversation to resume; continue it as a new thread instead.' }
     }
-    // A worktree session's cwd IS its worktree (destroySession removes it), so
+    // A worktree session's cwd IS its worktree, so
     // the directory check in _archiveCommonRefusal already covers that case.
     return null
   }
@@ -6436,6 +6497,7 @@ export class SessionManager extends EventEmitter {
       newId = this.createSession({
         // Named by the create plan, at its last step (a refused create spends no number).
         successorOf: { name: baseName, cwd: saved.cwd },
+        nameOrigin: saved.nameOrigin,
         cwd: saved.cwd,
         // A failed restore's explicit null selects the provider default. Keep archive defaulting unchanged.
         model: origin === 'archive' ? saved.model || undefined : saved.model,
@@ -7951,8 +8013,7 @@ export class SessionManager extends EventEmitter {
     const dir = entry?.worktreePath
     if (!entry || entry.session !== session || !dir || this._destroying || entry._destroying) return
     this._worktreeDirExists(dir).then((exists) => {
-      // Chroxy's own removals (destroy, rollback) take the entry out of `_sessions`
-      // before they remove the directory, so a vanished entry is the only guard needed.
+      // A check started before teardown must not warn a closed or replaced session.
       if (this._sessions.get(sessionId) !== entry) return
       if (exists) {
         // Back again: a later deletion is a new loss and warns again.
@@ -8283,9 +8344,10 @@ export class SessionManager extends EventEmitter {
     // reconnects, either the session was destroyed or the user already saw
     // the confirmation.
     // #5016: `agent_event` carries a Task subagent's intermediate wire
-    // events (tool_start / tool_result / tool_input_delta / stream_delta)
-    // tagged with the parent's toolUseId. Transient (not replayed on
-    // reconnect — the canonical Task tool_result fold lands in history).
+    // events (tool_start / tool_result / tool_input_delta / stream_delta / warning)
+    // tagged with the parent's toolUseId. A full history reload during a Task
+    // loses earlier live warnings. A successful Task's final tool_result
+    // includes the warning notes and is recorded in history.
     // #5160: `activity_delta` / `activity_snapshot` carry the Control Room
     // activity tree (ActivityRegistry on BaseSession). Transient — not
     // replayed from history; a reconnecting client gets the full tree from

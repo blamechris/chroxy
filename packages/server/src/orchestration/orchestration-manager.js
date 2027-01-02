@@ -27,6 +27,7 @@
  */
 
 import { EventEmitter } from 'node:events'
+import { worktreeContains } from '../worktree-reclaim.js'
 import { randomBytes } from 'node:crypto'
 import { extractDecision, DecisionParseError, buildRepairPrompt } from './decision-contract.js'
 import { makeGate, resolveGate as resolveGateModel, nextGateId, assertRunTransition, assertNodeTransition } from './run-model.js'
@@ -249,6 +250,7 @@ export class OrchestrationManager extends EventEmitter {
 
   createRun({ title = '', goal = null, cwd, preset = null, budgetUsd = null, autoApprovePlan = false, roleOverrides = null } = {}) {
     if (!cwd || typeof cwd !== 'string') throw new Error('createRun requires a cwd')
+    this._sm._assertWorktreeNotReclaiming?.({ cwd })
     if (this._validateCwd) {
       const cwdError = this._validateCwd(cwd)
       if (cwdError) throw new Error(`invalid cwd: ${cwdError}`)
@@ -555,6 +557,11 @@ export class OrchestrationManager extends EventEmitter {
       // Bail if the run was cancelled/torn down while an await was in flight —
       // don't drive more turns or write status on a dead run.
       if (run.cancelled || !this._runs.has(run.runId)) return null
+      // Initial spawn, redelegation and gate retries all enter here before
+      // briefing. Never let a detached worker proceed to review or merge.
+      if (st.spec.role === 'implement' && (!st.worktreePath || !st.branch || !st.baseSha)) {
+        return this._escalateSubtask(run, subtaskId, st.worktreePath ? 'could not create worker branch' : 'missing worker worktree')
+      }
       // `iterations` counts committee round-trips already spent; at the cap we
       // stop and escalate rather than looping forever on a stubborn subtask.
       if (st.iterations >= this._cfg.maxCommitteeIterations) {
@@ -614,6 +621,16 @@ export class OrchestrationManager extends EventEmitter {
     // what a SessionLimitError throw leaves behind). `briefing` is written by
     // the committee loop's first step, immediately after this returns.
     this._setSubtaskStatus(run, subtaskId, 'spawning')
+    if (role === 'implement') {
+      // Committee iterations also count revisions and reset on a gate retry.
+      // Only a new worker starts a new branch and invalidates the old review.
+      st.workerAttempt = (st.workerAttempt ?? 0) + 1
+      st.branch = null
+      st.baseSha = null
+      st.worktreePath = null
+      st.poa = null
+      st.result = null
+    }
     const sessionId = this._spawnSession(run, { role, subtaskId })
     run.ownedSessions.set(sessionId, { role, subtaskId })
     if (role === 'implement') {
@@ -625,11 +642,15 @@ export class OrchestrationManager extends EventEmitter {
       const worktreePath = this._workerWorktreePath(sessionId)
       st.worktreePath = worktreePath
       if (worktreePath) {
-        const branchName = `chroxy/orch/${run.runId}/${subtaskId}`
+        const prefix = `chroxy/orch/${run.runId}/${subtaskId}`
+        const candidate = st.workerAttempt === 1 ? prefix : `${prefix}-attempt-${st.workerAttempt}`
         try {
-          const branchExists = await this._gitOps.branchExists(worktreePath, branchName)
-          if (branchExists.exists) await this._gitOps.deleteBranch(worktreePath, branchName)
+          // Retained checkouts still own their branches. switch -c also
+          // refuses a collision that races the probe or occupies the fallback.
+          const { exists } = await this._gitOps.branchExists(worktreePath, candidate)
+          const branchName = exists ? `${candidate}-${sessionId}` : candidate
           const { branch, baseSha } = await this._gitOps.createBranch(worktreePath, branchName)
+          if (branch !== branchName || !baseSha) throw new Error('incomplete worker branch setup')
           st.branch = branch
           st.baseSha = baseSha
         } catch (err) {
@@ -1189,6 +1210,15 @@ export class OrchestrationManager extends EventEmitter {
       // nodes/timeline/rollup).
       return cached ? cached.summary : recordToRunSummary(record, { report: this._reportExtra(row.runId) })
     }).filter(Boolean)
+  }
+
+  usesWorktree(path, sessionId) {
+    for (const run of this._runs.values()) {
+      if (run.ownedSessions.has(sessionId) || worktreeContains(path, run.cwd) ||
+          worktreeContains(path, run.integration?.worktreePath) ||
+          [...run.subtasks.values()].some(st => worktreeContains(path, st.worktreePath))) return true
+    }
+    return false
   }
 
   // { seq, run: RunDetail } for one run.

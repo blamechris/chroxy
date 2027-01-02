@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest'
 import {
   appendTurnOutcomeMarker,
   readResultTurnOutcome,
+  isInterruptedResult,
   isTurnOutcomeMarker,
   isSystemTabMessage,
   turnOutcomeMarkerText,
@@ -13,6 +14,15 @@ import type { ChatMessage } from './types'
 
 const msg = (partial: Partial<ChatMessage> & { id: string; type: ChatMessage['type'] }): ChatMessage =>
   ({ content: '', timestamp: 0, ...partial }) as ChatMessage
+
+it('uses the interruption flag only without a more specific outcome or requested Stop (#10399)', () => {
+  expect(isInterruptedResult({ interrupted: true })).toBe(true)
+  expect(isInterruptedResult({ turnOutcome: 'interrupted' })).toBe(true)
+  expect(isInterruptedResult({ interrupted: true, endedByStop: true })).toBe(false)
+  for (const turnOutcome of ['completed', 'refused', 'truncated', 'stopped', 'stopped_before_output', 'future']) {
+    expect(isInterruptedResult({ interrupted: true, turnOutcome })).toBe(false)
+  }
+})
 
 describe('readResultTurnOutcome (#7326)', () => {
   it('reads each marked outcome, with the frame timestamp as its identity', () => {

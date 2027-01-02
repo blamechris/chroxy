@@ -3,6 +3,7 @@
  *
  *   chroxy agent grant --label <label> --scope <tier> (--session <id> | --cwd <root>) [--ttl <dur>]
  *   chroxy agent list
+ *   chroxy agent log [label-or-principalId] [--limit <count>] [--json]
  *   chroxy agent revoke <label-or-principalId>
  *   chroxy agent disable --all | --label <label>
  *   chroxy agent enable --all | --label <label>
@@ -12,12 +13,15 @@
  * exactly as `chroxy agent-control` reaches it. The CLI never reads or writes the
  * principal store: the daemon process is the only writer, so daemon and CLI cannot race.
  *
- * `grant` REFUSES until the audit writer and kill switch land (contract section 12
- * landing order): it prints "agent principals not yet enabled" and exits non-zero without
- * contacting the daemon, and no token is generated anywhere.
+ * `grant` REFUSES throughout the observe groundwork (contract section 12): it prints
+ * "agent principals not yet enabled" and exits non-zero without contacting the daemon.
+ * No token is generated anywhere.
  */
+import { configFile, readGateConfig } from './shared.js'
+import { resolveFileLoggingConfig } from '../logger.js'
 import { PRINCIPALS_NOT_ENABLED_MESSAGE } from '../principal-store.js'
 import { LIVENESS_UNVERIFIED_MESSAGE } from './connection-state.js'
+import { readPrincipalAuditLog, printableAuditField, PRINCIPAL_LOG_DEFAULT_LIMIT, PRINCIPAL_LOG_MAX_LIMIT } from '../principal-audit-reader.js'
 
 const out = (s) => process.stdout.write(`${s}\n`)
 const err = (s) => process.stderr.write(`${s}\n`)
@@ -70,9 +74,8 @@ function formatWhen(ms) {
 }
 
 /**
- * `chroxy agent grant`. REFUSES, and does not even contact the daemon: until the audit
- * writer and kill switch land there is nothing to ask for, and no token is generated in
- * this process or any other. Always a failure.
+ * `chroxy agent grant`. Always refuses during the observe groundwork, without
+ * contacting the daemon or generating a token.
  */
 export async function runAgentGrant(_options = {}, deps = {}) {
   const e = deps.err || err
@@ -98,6 +101,50 @@ export async function runAgentList(options = {}, deps = {}) {
     w(`  ${p.label}  id=${p.principalId}  scope=${p.scope}  state=${p.state}  expires=${formatWhen(p.expiresAt)}`)
   }
   return { ok: true, reply }
+}
+
+function quoteAuditValue(value) {
+  return typeof value === 'string' && /[\s"'=]/u.test(value) ? JSON.stringify(value) : String(value)
+}
+
+/** Read the local audit files without a daemon connection or credential-store access. */
+export async function runAgentLog(label, options = {}, deps = {}) {
+  const w = deps.out || out
+  const e = deps.err || err
+  const raw = options.limit ?? PRINCIPAL_LOG_DEFAULT_LIMIT
+  const limit = typeof raw === 'number' ? raw : /^\d+$/.test(raw) ? Number(raw) : NaN
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > PRINCIPAL_LOG_MAX_LIMIT) {
+    e(`Limit must be an integer from 1 to ${PRINCIPAL_LOG_MAX_LIMIT}.`)
+    return { ok: false, reason: 'bad_args' }
+  }
+  let result
+  let settings
+  try {
+    const config = (deps.readConfig || readGateConfig)(configFile())
+    settings = resolveFileLoggingConfig(config)
+    if (deps.logDir) settings.logDir = deps.logDir
+    result = await readPrincipalAuditLog({ label, limit, logDir: settings.logDir })
+  } catch (error) {
+    e(`Could not read agent audit log: ${printableAuditField(error.message)}`)
+    return { ok: false, reason: 'unavailable' }
+  }
+  if (result.matchedPrincipalId) e('Disable and enable by label are listed under the label.')
+  if (result.skippedLines > 0) e(`Skipped ${result.skippedLines} unreadable audit lines.`)
+  if (result.records.length === 0) {
+    const folder = printableAuditField(settings.logDir)
+    const message = !settings.enabled ? `File logging is off; log folder: ${folder}.`
+      : !result.hasLogFiles ? `No log file yet in ${folder}.`
+        : label !== undefined ? `No records for ${JSON.stringify(printableAuditField(label))} in ${folder}.`
+          : `No records at all in ${folder}.`
+    if (options.json) e(message)
+    else w(message)
+  }
+  if (options.json) w(JSON.stringify(result.records, null, 2))
+  else for (const record of result.records) {
+    const fields = Object.entries(record).filter(([key]) => key !== 'ts' && key !== 'kind' && key !== 'label')
+    w(`${quoteAuditValue(record.ts || '-')} ${quoteAuditValue(record.label || '(unknown)')} ${record.kind} ${fields.map(([key, value]) => `${key}=${quoteAuditValue(value)}`).join(' ')}`)
+  }
+  return { ok: true, ...result }
 }
 
 export async function runAgentRevoke(target, _options = {}, deps = {}) {
@@ -195,6 +242,16 @@ export function registerAgentCommand(program) {
     .action(async (options) => {
       await runAgentGrant(options)
       process.exitCode = 1
+    })
+
+  agent
+    .command('log [label-or-principalId]')
+    .description('Read local agent audit records, newest last (also works with the daemon stopped)')
+    .option('--limit <count>', `Number of records, 1–${PRINCIPAL_LOG_MAX_LIMIT}`, String(PRINCIPAL_LOG_DEFAULT_LIMIT))
+    .option('--json', 'Output machine-readable JSON')
+    .action(async (label, options) => {
+      const r = await runAgentLog(label, options)
+      if (!r.ok) process.exitCode = 1
     })
 
   agent

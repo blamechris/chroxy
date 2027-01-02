@@ -132,15 +132,17 @@ function readInProcess(root, sessionId, add) {
  * @param {Map<string, string>} [opts.permissionSessionMap] requestId -> owning session id
  * @param {number} [opts.now]
  * @param {number} [opts.max]
+ * @param {number} [opts.since]  exclude unknown or earlier creation times, including the boundary millisecond
  * @returns {{ generatedAt: number, permissions: object[], truncated: boolean }}
  */
 export function collectPendingPermissions({
-  sessionIds, sessionManager, pendingPermissions, permissionSessionMap, now = Date.now(), max = PRINCIPAL_PENDING_PERMISSIONS_MAX,
+  sessionIds, sessionManager, pendingPermissions, permissionSessionMap, now = Date.now(), max = PRINCIPAL_PENDING_PERMISSIONS_MAX, since,
 }) {
   const wanted = new Set(sessionIds)
   const byRequest = new Map()
   let incomplete = false
   const add = (request) => {
+    if (since !== undefined && (request.createdAt === null || request.createdAt <= since)) return
     // One request id is one request: the in-process read goes first, so a hook entry that
     // somehow shares its id never replaces it.
     if (!byRequest.has(request.requestId)) byRequest.set(request.requestId, request)

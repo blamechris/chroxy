@@ -479,6 +479,8 @@ export interface ChatMessage {
    * whole text and shows a "Not sent" label where a queued one shows "Queued".
    */
   notSent?: string;
+  /** Daemon-authored input is never a human answer. */
+  source?: 'daemon';
   /** Newest daemon admission attempt known for this user id. */
   attempt?: number;
   /**

@@ -1,0 +1,37 @@
+{
+  "range": "^22.13.0 || >=23.4.0",
+  "satisfies": [
+    { "version": "v22.12.0", "ok": false },
+    { "version": "v22.12.9", "ok": false },
+    { "version": "v22.9.0", "ok": false },
+    { "version": "v22.13.0", "ok": true },
+    { "version": "v22.13.1", "ok": true },
+    { "version": "v22.100.0", "ok": true },
+    { "version": "v23.0.0", "ok": false },
+    { "version": "v23.3.0", "ok": false },
+    { "version": "v23.3.99", "ok": false },
+    { "version": "v23.4.0", "ok": true },
+    { "version": "v23.11.1", "ok": true },
+    { "version": "v24.0.0", "ok": true },
+    { "version": "v26.1.0", "ok": true },
+    { "version": "v21.99.0", "ok": false },
+    { "version": "v20.11.0", "ok": false },
+    { "version": "22.13.0", "ok": true },
+    { "version": "v22.13.0\n", "ok": true },
+    { "version": "v22.13.0-rc.1", "ok": false },
+    { "version": "v24.0.0-nightly20250101abcdef", "ok": false },
+    { "version": "v22.13", "ok": false },
+    { "version": "v22", "ok": false },
+    { "version": "v22.13.0.1", "ok": false },
+    { "version": "v22.x.0", "ok": false },
+    { "version": "node v22.13.0", "ok": false },
+    { "version": "garbage", "ok": false },
+    { "version": "", "ok": false }
+  ],
+  "ascending": [
+    ["v22.9.0", "v22.13.0"],
+    ["v22.13.0", "v22.100.0"],
+    ["v9.0.0", "v22.0.0"],
+    ["v22.13.2", "v22.13.10"]
+  ]
+}

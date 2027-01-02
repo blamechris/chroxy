@@ -34,13 +34,15 @@ async function boot({ authRequired = true } = {}) {
   const publish = createSpy(() => ({ slug: 'abc', title: 'T', bytes: 1, createdAt: 1 }))
   const pagesStore = { maxPageBytes: 1000, publish, list: () => [] }
   server = new WsServer({ port: 0, apiToken: 'primary-tok', sessionManager: made.manager, authRequired, pairingManager: pm, tokenManager: tm, pagesStore })
+  const reclaim = createSpy(() => ({ rows: [], receipt: 'test-list' }))
+  server._worktreeReclaimer = { list: reclaim }
   server.start('127.0.0.1')
   await new Promise((r, j) => { server.httpServer.once('listening', r); server.httpServer.once('error', j) })
   clearInterval(server._pingInterval)
   const session = made.sessionsMap.get('session-1').session
   const answers = []
   session.respondToPermission = (rid, d) => { answers.push({ rid, d }); return true }
-  return { port: server.httpServer.address().port, made, setDeclaredStatus, publish, answers }
+  return { port: server.httpServer.address().port, made, setDeclaredStatus, publish, reclaim, answers }
 }
 
 // Headers first, the body later: the window in which a credential can end.
@@ -63,6 +65,15 @@ const endPrimary = () => tm.revoke()
 
 // One row per route that reads a body after validating its bearer.
 const ROUTES = [
+  {
+    name: 'POST /api/worktrees/reclaim',
+    authOffAllowed: false,
+    path: '/api/worktrees/reclaim',
+    tokens: ['primary'],
+    prep: () => {},
+    body: JSON.stringify({ action: 'list' }),
+    effects: (b) => b.reclaim.callCount,
+  },
   {
     name: 'POST /permission-response',
     path: '/permission-response',
@@ -119,14 +130,14 @@ describe('a request whose bearer ended while the body was arriving changes nothi
       })
     }
 
-    it(`${route.name}, auth off: there is no bearer to re-check, the request is accepted`, async () => {
+    it(`${route.name}, auth off: ${route.authOffAllowed === false ? 'owner authentication is required' : 'there is no bearer to re-check, the request is accepted'}`, async () => {
       const b = await boot({ authRequired: false })
       route.prep(b)
       const h = await openPost(b.port, route.path, null, route.body)
       await tick()
       const status = await h.finish()
-      assert.match(status, /200/)
-      assert.equal(route.effects(b), 1)
+      assert.match(status, route.authOffAllowed === false ? /403/ : /200/)
+      assert.equal(route.effects(b), route.authOffAllowed === false ? 0 : 1)
     })
   }
 })
@@ -235,7 +246,7 @@ function hookBodyReaders(src) {
 }
 
 describe('tripwire: a named body reader after bearer validation is followed by the shared re-check', () => {
-  it('the real routes all go through the shared re-check, and the scan finds the known three', () => {
+  it('the real routes all go through the shared re-check, and the scan finds the known sites', () => {
     const found = []
     const walkDir = (d) => {
       for (const e of readdirSync(d, { withFileTypes: true })) {
@@ -249,7 +260,7 @@ describe('tripwire: a named body reader after bearer validation is followed by t
       }
     }
     walkDir(SRC)
-    assert.deepEqual(found.map((s) => s.file).sort(), ['http-routes.js', 'http-routes.js', 'ws-permissions.js'])
+    assert.deepEqual(found.map((s) => s.file).sort(), ['http-routes.js', 'http-routes.js', 'http-routes.js', 'ws-permissions.js'])
     assert.deepEqual(found.filter((s) => !s.rechecks), [], 'a route reads a body after bearer validation without re-checking it')
   })
 
