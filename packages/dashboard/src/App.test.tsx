@@ -7249,6 +7249,20 @@ describe('#10421 background tab status', () => {
     })
   })
 
+  it('a confirmed idle answer outranks an older busy roster row, until newer work', async () => {
+    await withTabs(({ frame, switchTo, working, queries }) => {
+      stream(frame)
+      frame(roster(undefined, true))
+      switchTo('B')
+      frame({ type: 'session_activity', isBusy: false }) // updates the tab, not the roster row
+      expect(working()).toBe(true)
+      frame(roster(queries()[0]))
+      expect(working()).toBe(false)
+      frame(roster(undefined, true))
+      expect(working()).toBe(true)
+    })
+  })
+
   it('does not reuse a delayed answer after reopening the tab', async () => {
     await withTabs(({ frame, switchTo, working, queries }) => {
       stream(frame)
