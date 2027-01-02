@@ -881,7 +881,8 @@ describe('Sidebar', () => {
       // role="img" + aria-label is the dashboard convention for icon-only
       // badges so screen readers reliably announce the state.
       expect(badge).toHaveAttribute('role', 'img')
-      expect(badge).toHaveAttribute('aria-label', 'Stdin forwarding disabled')
+      expect(badge).toHaveAttribute('aria-label', 'This session can no longer receive messages')
+      expect(badge).toHaveAttribute('title', expect.stringContaining('Start a new session'))
       expect(screen.queryByTestId('sidebar-stdin-disabled-healthy')).not.toBeInTheDocument()
     })
 

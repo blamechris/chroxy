@@ -53,6 +53,7 @@ import {
 import { useConnectionStore, selectHasRetryTarget } from './store/connection'
 import { resolveSessionUsage, useLiveCumulativeUsage } from './store/live-usage'
 import { findCreateFailure } from './store/create-failure'
+import { useStdinRecovery } from './hooks/useStdinRecovery'
 import type { ContextOccupancy } from '@chroxy/store-core'
 import type { SessionNotification } from './store/types'
 import { isSessionListed } from './store/utils'
@@ -1345,33 +1346,7 @@ export function App() {
     performCloseSession(sessionId)
   }, [sessions, confirmSessionClose, performCloseSession])
 
-  // #3567 / #3602: dedicated restart handler for the StdinDisabledBanner.
-  // Creates a replacement session FIRST and then destroys the broken one so
-  // the swap never leaves the user with zero sessions. The server's
-  // `destroy_session` handler rejects "Cannot destroy the last session" (see
-  // `packages/server/src/handlers/session-handlers.js`), so a destroy-first
-  // ordering would fail in the common case where the wedged session is the
-  // only one open. Creating first also avoids an intermediate
-  // `session_switched` away from the restarted session when the active
-  // session is destroyed. The replacement keeps the same cwd / name /
-  // provider / model / permissionMode so the user lands back where they
-  // started without going through the create-session modal. No confirm
-  // dialog — destruction is implicit in "restart" and any in-flight Claude
-  // work was already wedged behind the broken stdin pipe.
-  const handleRestartSession = useCallback((sessionId: string) => {
-    const session = sessions.find(s => s.sessionId === sessionId)
-    if (!session) return
-    createSession({
-      name: session.name,
-      cwd: session.cwd || undefined,
-      provider: session.provider,
-      model: session.model || undefined,
-      permissionMode: session.permissionMode || undefined,
-      worktree: session.worktree,
-    })
-    // Retain the old session's draft if its worktree prevents closing.
-    destroySession(sessionId)
-  }, [sessions, destroySession, createSession])
+  const stdinRecovery = useStdinRecovery(sessions, activeSessionId, createConfirmedSessions, createFailures)
 
   // #4045: sidebar right-click context menu open + dismiss handlers. The
   // open path stashes the click target + viewport coordinates so the
@@ -3456,11 +3431,7 @@ export function App() {
             currently-active session. The flag persists across server restarts
             (#3540 / #3564), so this banner appears immediately after a
             cold-restart reconnect without needing a fresh `error` event. */}
-        <StdinDisabledBanner
-          visible={!!sessions.find(s => s.sessionId === activeSessionId)?.stdinForwardingDisabled}
-          sessionId={activeSessionId}
-          onRestart={handleRestartSession}
-        />
+        <StdinDisabledBanner {...stdinRecovery} />
 
         {/* Startup error screen — shown when server failed to start (Tauri).
             #5211 — suppressed while the Control Room tab is active so the two

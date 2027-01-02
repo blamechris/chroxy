@@ -26,6 +26,8 @@ export interface CreateFailure {
   /** The creates this refusal can be about: its echoed id, or every unanswered one. */
   ids: string[]
   message: string
+  /** An id-less error can inform the dialog, but cannot confirm a specific refusal. */
+  inferred?: boolean
 }
 
 export interface CreateTrackingState {
@@ -105,7 +107,7 @@ export function afterRefusalFrame(
   if (state.createInFlight.length === 0) return null
   return {
     createInFlight: [],
-    createFailures: keepWithDialog([...state.createFailures, { ids: [...state.createInFlight], message }], (failure) => failure.ids.includes(state.createDialogId ?? '')),
+    createFailures: keepWithDialog([...state.createFailures, { ids: [...state.createInFlight], message, inferred: true }], (failure) => failure.ids.includes(state.createDialogId ?? '')),
   }
 }
 

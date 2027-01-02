@@ -1,31 +1,24 @@
-/**
- * StdinDisabledBanner — surfaces the latched `stdinForwardingDisabled` flag
- * from `session_list` metadata (#3540 / #3564 / #3567).
- *
- * Once a SidecarProcess emits `stdin_disabled` (#3402, #3501) the sidecar's
- * stdin pipe is permanently broken. The server latches the flag onto the
- * session, persists it across restarts, and surfaces it via `session_list`
- * so reconnecting clients can render this banner without waiting for a fresh
- * `error{code:'stdin_disabled'}` event (which only fires once on the original
- * process). Restarting the session is the only recovery path — clicking
- * "Restart Session" invokes the parent's `onRestart` handler which creates a
- * replacement session first (same cwd / name / provider / model /
- * permissionMode) and then destroys the wedged one (#3602). Create-then-
- * destroy avoids the server's "Cannot destroy the last session" rejection in
- * the common single-session case. No confirm dialog — destruction is implicit
- * in "restart".
- */
-
+/** The server latches input loss on the session, including across reconnects. */
 export interface StdinDisabledBannerProps {
   visible: boolean
   sessionId: string | null
   onRestart: (sessionId: string) => void
+  worktree?: boolean
+  docker?: boolean
+  unavailable?: string
+  pending?: boolean
+  feedback?: string
 }
 
 export function StdinDisabledBanner({
   visible,
   sessionId,
   onRestart,
+  worktree,
+  docker,
+  unavailable,
+  pending,
+  feedback,
 }: StdinDisabledBannerProps) {
   if (!visible || !sessionId) return null
 
@@ -39,20 +32,30 @@ export function StdinDisabledBanner({
       data-testid="stdin-disabled-banner"
       role="status"
       aria-live="polite"
+      aria-atomic="false"
     >
       <span className="stdin-disabled-banner-icon" aria-hidden="true">
         !
       </span>
       <span className="stdin-disabled-banner-message">
-        Stdin forwarding lost — restart this session to continue.
+        This session can no longer receive messages. It stays open.{' '}
+        {unavailable || (worktree
+          ? 'Unsaved changes stay in this working folder. The new session will use a fresh working folder.'
+          : 'Both sessions will share a folder. The original may still be changing the same files.')}
+        {!unavailable && (docker
+          ? ' This requests a new Docker container with default settings. Use New Session to choose an environment.'
+          : ' Environment settings are not copied.')}
+        {feedback && <strong> {feedback}</strong>}
       </span>
       <button
         className="btn-retry"
         data-testid="stdin-disabled-restart-button"
-        onClick={() => onRestart(sessionId)}
+        onClick={() => { if (!pending) onRestart(sessionId) }}
+        disabled={!!unavailable}
+        aria-disabled={pending || undefined}
         type="button"
       >
-        Restart Session
+        Start new session
       </button>
     </div>
   )

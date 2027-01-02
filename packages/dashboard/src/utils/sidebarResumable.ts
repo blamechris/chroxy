@@ -18,7 +18,7 @@ export const RESUMABLE_EXTRA_REPOS = 3
 
 // Chroxy's own worktree-isolated sessions run in `~/.chroxy/worktrees/<hex>`;
 // those transcripts belong to the session's repo, not to a project of their own.
-const MANAGED_WORKTREE_RE = /[\\/]\.chroxy[\\/]worktrees[\\/]/
+export const MANAGED_WORKTREE_RE = /[\\/]\.chroxy[\\/]worktrees[\\/]/
 
 export interface ResumableSessionRef {
   cwd?: string

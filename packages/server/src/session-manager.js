@@ -3857,6 +3857,14 @@ export class SessionManager extends EventEmitter {
       const stdinDroppedCount = totals && Number.isFinite(totals.count) ? totals.count : 0
       const resolvedProvider = entry.provider || this._providerType
       const billingClass = this._usageBillingClass(sessionId, entry)
+      // Isolation labels can hide a sandbox or external container behind a
+      // worktree. Only attest to a fresh, plain Docker launch. Restore normalizes
+      // missing legacy binding fields to the same values as explicit defaults.
+      const plainDockerRecovery = entry.session._stdinForwardingDisabled === true &&
+        entry.provider === 'docker-sdk' && ProviderClass.capabilities?.containerized === true &&
+        entry._isRestore === false && entry.sandbox === false && entry.sandboxSettings === null &&
+        entry.environmentId === null && entry.environmentCwd === null && entry.containerId === null &&
+        entry.containerUser === null && entry.containerCliPath === null
       list.push({
         sessionId,
         name: entry.name,
@@ -3947,6 +3955,7 @@ export class SessionManager extends EventEmitter {
         // sessions in the same process. Strict-boolean coerce so
         // non-Sdk providers round-trip as `false`.
         stdinForwardingDisabled: !!entry.session._stdinForwardingDisabled,
+        ...(plainDockerRecovery ? { plainDockerRecovery: true } : {}),
         // #3573: hydrate cumulative stdin_dropped totals on reconnect so a
         // dashboard / mobile client that joins after one or more drops
         // already happened can paint the live "X bytes lost over N drops"

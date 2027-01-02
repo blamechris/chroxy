@@ -857,10 +857,10 @@ export function SessionBar({ sessions, onSwitch, onClose, onRename, onNewSession
               <span
                 className="tab-stdin-disabled-badge"
                 data-testid="tab-stdin-disabled-badge"
-                title="Stdin forwarding lost — restart this session"
-                aria-label="Stdin forwarding disabled"
+                title="This session can no longer receive messages. Start a new session to continue."
+                aria-label="This session can no longer receive messages"
               >
-                stdin lost
+                Input lost
               </span>
             )}
 
