@@ -41,26 +41,26 @@ through `chroxy service stop` even before it publishes discovery files. Refs #10
 
 ## What it does, and does not do
 
-The script does not keep a journal of what it did. Every tick it compares what **is** with what **should be** and does whatever closes the gap, so an interrupted run needs no recovery code: the next tick sees the gap and closes it.
+Every tick compares what **is** with what **should be**. It retains a restart attempt and a protocol floor across interruptions; neither a receipt nor an old owner answering can certify the replacement.
 
 Desired state: **the daemon runs `desired`, the checkout `HEAD` is `desired`, and the dashboard build is from `desired`.**
 
 - *What the daemon runs* is read from the daemon itself: `GET /api/daemon/idle` returns the `commit` the process started from. It is never inferred from a pid or from a record of what the script did.
 - *What the build is from* is `<configDir>/deploy-build.json` (`{ sha, lockHash }`, the "build stamp"). It is written only after a successful build and deleted, before anything else happens, whenever the tree or build is about to change. `lockHash` is the sha256 of every `package-lock.json` in the working tree (root and `packages/*`, sorted by path). `npm ci` runs only when the stamp is missing or its `lockHash` differs from the tree's.
-- *`desired`* is, in order: the **owed rollback** if there is one (`rollbackTo` in `deploy-state.json`); otherwise the tip of the remote branch, except a tip that already failed (`failedTarget`), which is skipped (the daemon's own commit is `desired`) until `main` moves or you pass `--retry`.
+- *`desired`* is selected after resolving any saved attempt (see below), then, in order: the **owed rollback** if there is one (`rollbackTo` in `deploy-state.json`); otherwise the tip of the remote branch, except a tip that already failed (`failedTarget`), which is skipped (the daemon's own commit is `desired`) until `main` moves or you pass `--retry`.
 
 ### Each tick
 
 1. **Lock.** The script takes a kernel-held TCP port, `127.0.0.1:<--lock-port>` (default 47651), for the whole run. The kernel gives it to exactly one process and takes it back when that process exits, so there is nothing to go stale and no reclaim protocol. If the port is taken the run prints `another deploy is running (or port N is in use)`, exits 0 with outcome `locked`, and touches no state, stamp or log. Leftover `deploy.lock`, `deploy.lock.reclaim` and `deploy-pending-restart.json` files from earlier designs are deleted. `deploy-state.json` is read and written only while the lock is held.
 2. **Checkout.** It must be a clean git tree on the followed branch (otherwise `refused`, exit 1, nothing touched). `git fetch` then runs with `GIT_TERMINAL_PROMPT=0`, so an unattended fetch fails instead of waiting for a credential.
-3. **Probe.** It asks the daemon (below) whether it is idle and which commit it runs, and classifies the answer as one of four kinds: **idle**, **busy**, **down** (nothing is listening: the daemon's port **refused** a connection; `connection.json` is not proof, so when it is missing, unreadable or names a dead pid the script checks `GET /health` on the port (`--port`, else the port in `connection.json`, else 8765), and only a refused connection is down while any answer, a timeout or a reset is unknown) or **unknown** (something may be listening but cannot answer: a 404 from a daemon that predates the route, any other non-200, a timeout, a connection reset, an unreadable body, or a port that answers while `connection.json` is missing or stale). A daemon that is reachable but reports **no commit** cannot be certified either. Every one of those but idle defers (exit 0, logged once per target) and touches nothing. `--force` is how you bootstrap past this (see below).
+3. **Probe and resolve a saved attempt.** Before selecting an owed rollback, a saved attempt is either verified through the settle check, deferred for a live contended waiter, or dropped so the ordinary owed rollback can proceed subject to the floor. It asks the daemon (below) whether it is idle and which commit it runs, and classifies the answer as one of four kinds: **idle**, **busy**, **down** (nothing is listening: the daemon's port **refused** a connection; `connection.json` is not proof, so when it is missing, unreadable or names a dead pid the script checks `GET /health` on the port (`--port`, else the port in `connection.json`, else 8765), and only a refused connection is down while any answer, a timeout or a reset is unknown) or **unknown** (something may be listening but cannot answer: a 404 from a daemon that predates the route, any other non-200, a timeout, a connection reset, an unreadable body, or a port that answers while `connection.json` is missing or stale). A daemon that is reachable but reports **no commit** cannot be certified either. Every one of those but idle defers (exit 0, logged once per target) and touches nothing. `--force` is how you bootstrap past this (see below).
 4. **Nothing to do.** If the daemon runs `desired`, `HEAD` is `desired` and the stamp is `desired`, the run prints one console line, writes nothing to `deploy.log`, forgets the last logged condition (so a later repeat of an earlier failure is news again), and exits 0.
-5. **Busy gate, before any mutation.** If the daemon is busy and there is work to do, the run defers (exit 0) and touches nothing: not the tree, not the build, not the daemon. This applies to forward deploys, repairs and owed rollbacks alike, and **`unknown` is treated exactly like busy**: a daemon whose probe times out or answers 500 may well be mid-turn. The one exception is an owed rollback against a daemon that is **down**, meaning nothing is listening: there is nothing to lose, so it proceeds. (A hung daemon, whose pid is alive but whose probe times out, therefore never gets a rollback restart by itself; restart it by hand or use `--force`.) The other exception is an owed rollback against a daemon that answers 404 or reports no commit: it cannot be certified, so the tree is restored, `rollbackTo` is **cleared** (which is what stops it looping), nothing is signalled, and the log line says to restart the daemon by hand or run once with `--force`. This is **not** reported as a success: outcome `rollback-manual-restart`, exit 1, and `last-deploy.json` records that result.
+5. **Busy gate, before any mutation.** If the daemon is busy and there is work to do, the run defers (exit 0) and touches nothing: not the tree, not the build, not the daemon. This applies to forward deploys, repairs and owed rollbacks alike, and **`unknown` is treated exactly like busy**: a daemon whose probe times out or answers 500 may well be mid-turn. An owed rollback against a daemon that is **down** may proceed, subject to the floor. A forward recovery after `rollback-refused` may also proceed while the daemon is down and no live contended waiter exists; busy and unknown still defer. (A hung daemon, whose pid is alive but whose probe times out, therefore never gets a rollback restart by itself; restart it by hand or use `--force`.) The other exception is an owed rollback against a daemon that answers 404 or reports no commit: it cannot be certified, so the tree is restored, `rollbackTo` is **cleared** (which is what stops it looping), nothing is signalled, and the log line says to restart the daemon by hand or run once with `--force`. This is **not** reported as a success: outcome `rollback-manual-restart`, exit 1, and `last-deploy.json` records that result.
 6. **Repair.** If the daemon already runs `desired` but `HEAD` or the stamp differ, the tree is converged to `desired` with no restart (`repaired checkout to <sha> (no restart needed)`). This is also how a build that was interrupted, or a rollback whose tree step failed, is finished.
 7. **Converge the tree** (one shared procedure for forward deploys and rollbacks): delete the stamp (mandatory); move `HEAD` to `desired` with `merge --ff-only` when `desired` descends from `HEAD`, or `reset --hard` when it is an ancestor; refuse otherwise. A forward deploy never resets away local commits, so a checkout that is ahead or diverged is refused. Then `npm ci` if the lock hashes differ, build the dashboard, write the stamp.
    - **Forward build failure:** the target becomes the `failedTarget` (mandatory write), then the tree is converged back to what the daemon runs, with no restart (exit 1, `rolled-back (build failed: ...)`). If that fails too, `rollbackTo` is set so the next tick keeps trying.
-8. **Busy re-check.** The build took time, so the daemon is **always** probed again. If it is now busy or unknown (or, for a forward deploy, down), a forward deploy converges the tree back to what the daemon runs and defers (`deferred after build: ...`, exit 0, not a failed target). A rollback defers and stays owed. Only a rollback that finds the daemon still **down** goes ahead without an idle verdict: a daemon that was down at the start of the tick may have been relaunched by launchd, and be busy, by the time the build finishes.
-9. **Restart.** For a forward deploy, `rollbackTo = <what the daemon runs now>` is written (mandatory) **before** the signal, so an interruption anywhere after it leaves a rollback owed rather than a false "up to date". Then `launchctl kill SIGTERM gui/<uid>/<label>` (a graceful SIGTERM, never SIGKILL).
+8. **Busy re-check.** The build took time, so the daemon is **always** probed again. If it is now busy or unknown (or, for a forward deploy without recovery permission, down), a forward deploy converges the tree back to what the daemon runs and defers (`deferred after build: ...`, exit 0, not a failed target). A rollback defers and stays owed. Only a rollback or an explicitly permitted forward recovery that finds the daemon still **down** goes ahead without an idle verdict: a daemon that was down at the start of the tick may have been relaunched by launchd, and be busy, by the time the build finishes.
+9. **Restart.** For a forward deploy, `rollbackTo` and `attempt: { id, target, previous, signalledAt, protocols }` are written in the same mandatory atomic write **before** the signal. `id` is random per restart; `target` is fixed for that attempt even if the remote tip later changes. A failed signal that restores the tree clears the attempt and debt together. Then `launchctl kill SIGTERM gui/<uid>/<label>` (a graceful SIGTERM, never SIGKILL).
 10. **Verify** (one shared verifier for forward deploys, rollbacks and owed rollbacks):
     - the restart counts only when a probe reports `commit === desired` **and** local `/health` answers 200 **and** the pid differs from the pid that was signalled (when it was known); this is polled for `--health-timeout` seconds;
     - then it waits `--settle` seconds (default 15) and re-confirms the same pid, the same commit, a live process and health;
@@ -68,26 +68,86 @@ Desired state: **the daemon runs `desired`, the checkout `HEAD` is `desired`, an
     - then local health, pid and commit are confirmed **again**, because a daemon can die during a long tunnel wait.
     - A **tunnel-only** failure, with local health still confirmed, is **not** rolled back: the new daemon is serving locally and may already hold new work, and a rollback would not fix a tunnel. The outcome is `deployed-tunnel-unverified`, exit 1, a loud `DEPLOYED-TUNNEL-UNVERIFIED` line, the same `result` in `last-deploy.json`; `rollbackTo` is cleared and the target is **not** a `failedTarget`.
     - **Success** clears `rollbackTo` (mandatory), writes `last-deploy.json` (atomic) and one `deploy.log` line.
-11. **Any local failure** (wrong commit, wrong pid, unhealthy, died while settling or during the tunnel wait): the target becomes the `failedTarget` and the rollback runs in the same run through the same code. If the daemon is busy or unknown, the script waits for idle for up to `--health-timeout` seconds, logging that it waited. **If it is still not idle it stops, leaving the rollback owed**, and touches neither the tree nor the daemon: the next idle tick finishes it. Otherwise it converges the tree to `rollbackTo`, restarts, and verifies the same way with `desired = rollbackTo`. Success clears `rollbackTo`; failure keeps it.
+11. **Local failure without a live contended waiter** (wrong commit, wrong pid, unhealthy, died while settling or during the tunnel wait): the target becomes the `failedTarget` and the rollback runs in the same run through the same code. If the daemon is busy or unknown, the script waits for idle for up to `--health-timeout` seconds, logging that it waited. **If it is still not idle it stops, leaving the rollback owed**, and touches neither the tree nor the daemon: the next idle tick finishes it. Otherwise it converges the tree to `rollbackTo`, restarts, and verifies the same way with `desired = rollbackTo`. Success clears `rollbackTo`; failure keeps it.
 
 A rollback restores the **checkout and the dashboard build**. It cannot undo anything the new daemon wrote to `~/.chroxy` while it ran.
 
-### Interruption needs no recovery code
+### Waiting and interrupted attempts
 
-Kill the script at any point and the next tick converges:
+At the health deadline (90 seconds by default), a live `contended` receipt keeps
+the attempt and rollback debt, returns `waiting-for-lock` (exit 0), and does not
+mark the target failed. An `unsupported` or `error` receipt does not buy that wait.
+On the next tick, **before any owed-rollback logic**, the script:
 
-| Interrupted | What the next tick sees | What it does |
-|---|---|---|
-| during the tree change or the build | stamp missing | rebuilds (`npm ci` too: no stamp means no trusted install), then carries on with the deploy |
-| before the SIGTERM | `rollbackTo` set, daemon still runs the old commit | repairs the checkout back to the old commit (no restart); the target is retried on a later tick |
-| after the SIGTERM | `rollbackTo` set, daemon runs the new commit (or is still restarting) | rolls back (the interruption is not a verdict on the target, so it is not a `failedTarget`), then deploys the target again on the next tick. **That costs two extra restarts even when the new build was fine** (the rollback, then the redeploy). This is deliberate: an unverified state is never trusted. Remembering a `pendingTarget` so the second restart can be skipped is a follow-up. |
-| during a rollback | `rollbackTo` still set | finishes it |
+1. Accepts the attempt only when the daemon reports its target and passes local
+   health, the settle window, tunnel check and final local confirmation. It clears
+   the attempt, debt and floor and returns `deployed` (or the existing tunnel-only
+   warning outcome), without sending another signal.
+2. Defers through the usual deduplicated log while a live contended waiter exists.
+3. Otherwise drops the attempt and continues the owed rollback, subject to the floor.
 
-A restart is never certified by "the old commit answered" or "a pid changed": only the daemon reporting `desired` counts.
+The future lock-enabled server writes
+`<configDir>/state-lock-waiting.<pid>.json` with
+`{ pid, commit, kind, startedAt, updatedAt, instance }`. The two timestamps are ISO
+strings; `instance` is a nonempty string identifying the waiter incarnation. It
+refreshes every 30 seconds. This script only reads these files through the bounded
+regular-file reader. A receipt must match its filename PID and the **saved attempt
+target**, use kind `contended`, `unsupported` or `error`, name a live PID, have
+consistent timestamps, and have an update strictly less than 90 seconds old and
+not in the future. Across ticks the same PID/instance must advance `updatedAt`.
+An unchanged receipt cannot keep deferring after PID reuse. These files are hints,
+never proof of deployment success or authority to lower the floor.
+
+A backward clock step, a future/inconsistent receipt timestamp, or a receipt that
+cannot be read defers without blacklisting or rolling back for **at most three
+consecutive ticks**. The fourth uses the normal failure path. Genuine contention
+with advancing heartbeats can wait indefinitely; a stale receipt cannot. One
+verified advancing contender is sufficient even if a different receipt is
+unreadable or future-dated. A detected global clock reversal remains bounded.
+
+| Interrupted | Next tick |
+|---|---|
+| during the tree change or build | Rebuilds from the missing stamp, retaining the protocol floor. |
+| before the SIGTERM | Resolves the saved attempt first; without a waiter it may restore the old owner's tree only if compatible. |
+| after the SIGTERM | Settles the target, waits for a live contended receipt, or continues the owed rollback. An old owner answering is never replacement success. |
+| during a rollback | Finishes it only if the saved protocol floor still permits it. |
+
+### Every backward tree move respects the lock protocol
+
+Before a forward build can expose new code to the service manager, the script
+persists `protocols`: commit witnesses for every protocol seen during the attempt,
+including the previous and target commits. The attempt includes those witnesses
+too. `checkRollbackTarget` reads each witness's tracked
+`packages/server/state-lock-protocol` value through git; an absent source file
+imposes no requirement, otherwise the destination must have the same value.
+Git uncertainty refuses the move. The requirement survives a changed HEAD and
+is retained until deployment or rollback succeeds.
+
+This covers same-tick and owed rollbacks, checkout repair, no-commit/no-route
+restoration, and put-backs after build failure, a postpone, a busy recheck, runtime
+refusal or failed signal. **No signal sent does not mean the new code never ran**:
+the service manager may have restarted independently during the build.
+
+A rollback refusal leaves HEAD in place, sends no rollback signal, keeps the
+target failed, clears the debt and attempt, and records `rollback-refused` (exit
+1), logged once. A put-back refusal records `restore-refused` (exit 1), leaves the
+new tree in place and allows the next tick to deploy forward. The refusal cause
+and floor survive a newer remote tip. After `rollback-refused`, a down daemon can
+recover forward through **both** unavailable checks when no live contended waiter
+exists, including a waiter that starts from the new tree during the recovery build. An unsupported/error waiter does not block that recovery. Busy and unknown
+retain their protection through the final probe before the signal.
+
+Before activating lock-enabled code, update every deploy-script installation and
+verify no older tick is still in flight; run a later tick from the updated daily
+checkout. Other machines that skip this prerequisite require an attended update.
+Older scripts can read the additional state fields, but ignore them and cannot
+provide the floor. The first lock-enabled deployment has no automatic rollback to
+pre-lock code and must be attended. This change installs no lock file or receipt
+writer; those paths remain dormant until lock-enabled servers ship. Refs #10318.
 
 ### Safety-critical writes are mandatory
 
-`deploy-state.json` holds only `{ failedTarget, failedOutcome, rollbackTo, lastKey }`. Writes are temp file plus rename. Writes of `failedTarget`, `rollbackTo` and the build stamp are **mandatory**: if one fails (a full disk, say), the run aborts before its next change, with exit 1 and a loud `ABORTED: ...` console line (outcome `state-write-failed`). Deleting the stamp is mandatory the same way. A state file that cannot be **read** (as opposed to absent) aborts the run too, because `rollbackTo` might be in it, and so does one that parses but whose `rollbackTo` or `failedTarget` is not a commit: an owed rollback must never silently become "up to date". Both are left on disk for the operator to fix or delete. A state file that is corrupt is moved aside to `deploy-state.json.corrupt-<ts>`, logged, and treated as empty. Only the log dedupe key (`lastKey`) is best effort.
+`deploy-state.json` holds the existing failure/debt/log fields plus `attempt`, `protocols`, waiter heartbeat observations and the retained refusal cause. Old state files without the new fields still load; older scripts ignore the new fields. Writes are temp file plus rename. Writes of `failedTarget`, `rollbackTo`, the attempt, protocol floor, waiter progress and the build stamp are **mandatory**: if one fails (a full disk, say), the run aborts before its next change, with exit 1 and a loud `ABORTED: ...` console line (outcome `state-write-failed`). Deleting the stamp is mandatory the same way. A state file that cannot be **read** (as opposed to absent) aborts the run too, because `rollbackTo` might be in it, and so does one that parses but whose `rollbackTo` or `failedTarget` is not a commit: an owed rollback must never silently become "up to date". Both are left on disk for the operator to fix or delete. A state file that is corrupt is moved aside to `deploy-state.json.corrupt-<ts>`, logged, and treated as empty. Only the log dedupe key (`lastKey`) is best effort.
 
 ### A target that already failed is not retried
 
@@ -287,6 +347,8 @@ Run one tick on demand: `launchctl kickstart gui/$UID/com.chroxy.deploy`.
 | `rollback waited <n>s for the daemon to go idle` | The rollback held its SIGTERM for a busy daemon. |
 | `ROLLBACK-OWED to <sha12>: the daemon is still not idle after <n>s ...` | The rollback could not run because the daemon never went idle (busy, or unknown: a timeout or a 500); nothing was touched; the next idle tick completes it. Exit 1. |
 | `rolled-back to <sha12>` / `rollback completed to <sha12>` | A rollback was verified (right after a failed deploy / on a later tick). |
+| `waiting-for-lock: ...` | A live contended waiter or bounded uncertainty defers verification without a failed target or rollback. Exit 0; the attempt stays. |
+| `rollback-refused: ...` / `restore-refused: ...` | The destination predates a saved lock protocol or git cannot tell. HEAD stays in place; no rollback signal is sent. Exit 1; deploy a compatible fix forward. |
 | `ROLLBACK-FAILED (...)` | A rollback step failed (tree, build or verify). The rollback stays owed and the next tick retries. Go and look at launchd and the checkout. |
 | `ROLLBACK-FAILED after a failed build ...` / `... after the daemon turned ...` | The same, while restoring the tree after a failed build or a busy re-check. |
 | `refused-runtime: ...` | The exact replacement executable or the deploy job's own Node.js failed preflight. Before-build refusal preserves HEAD, dependencies and the build stamp, sends no restart signal, and retries on later ticks with a visible pending state and daily reminder. A failure after build is checked again before signalling. An owed rollback stays owed; after failed health, the running server remains unhealthy until rollback succeeds. Targets without state-keeper.js in git use a clearly logged version-only check in either direction; a tracked keeper missing on disk refuses. Service Node options are not checked. |
@@ -297,7 +359,7 @@ Run one tick on demand: `launchctl kickstart gui/$UID/com.chroxy.deploy`.
 
 Console only (no `deploy.log` line): `up to date at <sha12>`, `another deploy is running (or port N is in use); skipping this run`, `ABORTED: ...` (a mandatory write or an unreadable state file stopped the run), and every `[dry-run]` line.
 
-`~/.chroxy/pending-update.json`, `deploy-postpone.json` and `deploy-request.json` are the dashboard banner's files (see above). `~/.chroxy/last-deploy.json` holds the most recent verified result, `~/.chroxy/deploy-state.json` holds `failedTarget`, `rollbackTo` and the log dedupe key, `~/.chroxy/deploy-build.json` is the build stamp, and the launchd stdout/stderr logs above hold the one-line-per-tick console output.
+`~/.chroxy/pending-update.json`, `deploy-postpone.json` and `deploy-request.json` are the dashboard banner's files (see above). `~/.chroxy/last-deploy.json` holds the most recent verified result, `~/.chroxy/deploy-state.json` holds failure/debt state, the attempt, protocol witnesses, waiter observations, refusal cause and the log dedupe key, `~/.chroxy/deploy-build.json` is the build stamp, and the launchd stdout/stderr logs above hold the one-line-per-tick console output.
 
 ## Rolling back by hand
 
@@ -312,6 +374,6 @@ npm run build -w @chroxy/dashboard
 launchctl kill SIGTERM gui/$UID/com.chroxy.server
 ```
 
-Resetting by hand leaves the checkout behind `origin/main`, so a running agent would deploy `main` again on its next tick; that is why it is stopped first. When you start it again, a tick that finds the daemon on the right commit but no stamp simply rebuilds (`repaired checkout ...`). If `deploy-state.json` carries a `rollbackTo` or `failedTarget` you no longer want, delete the file.
+Resetting by hand leaves the checkout behind `origin/main`, so a running agent would deploy `main` again on its next tick; that is why it is stopped first. When you start it again, a tick that finds the daemon on the right commit but no stamp simply rebuilds (`repaired checkout ...`). Preserve the protocol floor in `deploy-state.json`; deleting the file can erase the evidence that prevents pre-lock code from starting. A manual rollback must retain compatibility with every protocol the deployed code may have used.
 
 A rollback to source predating this runtime preflight requires restarting the supervisor to load that older implementation.
