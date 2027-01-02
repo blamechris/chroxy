@@ -29,7 +29,7 @@ import {
   PROGRAMMATIC_CREDIT_ERA_START,
 } from './billing-class.js'
 import { checkDependencies } from './utils/check-dependencies.js'
-import { configPath } from './config-dir.js'
+import { configDir, configPath } from './config-dir.js'
 import { applyStrandedAck, detectStrandedState } from './config-dir-migration.js'
 import { CLAUDE_LOGIN_COMMAND, CLAUDE_CONTAINER_CREDENTIAL_ADVICE } from './utils/claude-login-command.js'
 import { isRunningInContainer } from './bind-host.js'
@@ -40,6 +40,7 @@ import { defaultClaudeConfigDir } from './utils/claude-config-dir.js'
 import { satisfiesNodeRange, NODE_RANGE_TEXT } from './node-runtime-range.js'
 import { probeRuntimeSync, formatRuntimeRefusal } from './runtime-preflight.js'
 import { loadServiceState, probeServiceRuntime, inspectInstalledService, SERVICE_OPTIONS_NOTICE } from './service.js'
+import { classifyFolder } from './state-folder-support.js'
 
 const log = createLogger('doctor')
 
@@ -653,6 +654,11 @@ export function checkRuntimeSupport({
   return checks
 }
 
+export async function checkDataFolderLock({ dir = configDir(), platform = process.platform, classify = classifyFolder } = {}) {
+  const { supported, reason } = await classify(dir, { platform, timeoutMs: 2000 })
+  return { name: 'Data folder lock', status: supported === true ? 'pass' : 'warn', message: reason }
+}
+
 /**
  * Run all preflight dependency checks and return results.
  *
@@ -738,13 +744,14 @@ export async function runDoctorChecks({
   checkUserLevelHook = false,
   userHookSettingsPath,
   strandedHookSettingsPath,
-  runtimeDeps, includeServiceRuntime = false,
+  runtimeDeps, includeServiceRuntime = false, folderDeps,
 } = {}) {
   const checks = []
 
   // 1. Node.js version
   checks.push(checkNodeVersion())
   checks.push(...checkRuntimeSupport({ platform, ...runtimeDeps, includeService: includeServiceRuntime }))
+  checks.push(await checkDataFolderLock({ platform, ...folderDeps }))
 
   // 2. Load config (once) — used for the Config check, provider resolution,
   // AND (#8041) the binary-provenance gate below. Moved ahead of the

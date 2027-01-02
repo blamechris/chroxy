@@ -527,3 +527,17 @@ describe('detectStrandedState identity compare is exact on a lossy-stat platform
     assert.equal(detectStrandedState({ source: '/fake/src', target: '/fake/src', statImpl }).relocated, false)
   })
 })
+
+it('detection and migration skip lock, receipt and temporary file names only', () => {
+  const ignored = ['session-state.lock', 'session-state.lock-journal', 'session-state.lock-wal',
+    'state-lock-waiting.123.json', 'state-lock-waiting.123.json.tmp-abc',
+    'session-state.json.tmp-123-abc', '.migrate-abc', 'session-state.locksmith-notes.json']
+  const kept = ['session-state.json', 'session-state.json.bak',
+    'state-lock-waiting-notes.json', 'session-state.json.tmp', '.migrate']
+  for (const name of [...ignored, ...kept]) write(source, name)
+  assert.deepEqual(detectStrandedState({ source, target }).stranded, [...kept].sort())
+  const result = migrateStrandedState({ source, target })
+  assert.deepEqual(result.failed, [])
+  assert.deepEqual(result.copied, [...kept].sort())
+  assert.deepEqual(readdirSync(target).sort(), [...kept].sort())
+})

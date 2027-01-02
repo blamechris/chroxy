@@ -50,6 +50,14 @@ import { writeFileRestricted } from './platform.js'
  */
 export const EPHEMERAL_ENTRIES = new Set(['supervisor.pid', 'update.lock'])
 
+export function isEphemeralEntry(name) {
+  return EPHEMERAL_ENTRIES.has(name)
+    || name.startsWith('session-state.lock')
+    || name.startsWith('state-lock-waiting.')
+    || name.startsWith('session-state.json.tmp-')
+    || name.startsWith('.migrate-')
+}
+
 /**
  * The two entries whose absence is actively destructive rather than merely
  * inconvenient, plus the credential store.
@@ -105,7 +113,7 @@ export function detectStrandedState({ source = defaultConfigDir(), target = conf
   }
 
   for (const name of entries) {
-    if (EPHEMERAL_ENTRIES.has(name)) continue
+    if (isEphemeralEntry(name)) continue
     if (!existsSync(join(target, name))) result.stranded.push(name)
   }
   result.stranded.sort()

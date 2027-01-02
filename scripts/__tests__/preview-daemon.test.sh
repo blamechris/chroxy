@@ -43,7 +43,7 @@ PD="$REPO_ROOT/scripts/preview-daemon.sh"
 # Every case below must run. Without this, a harness whose cases stop executing
 # prints "passed: 0  failed: 0" and exits 0 — "all cases passed" and "no case
 # executed" are the same observable outcome (#7653). Asserted EQUAL, not -ge.
-EXPECTED_CASES=364
+EXPECTED_CASES=372
 
 PASS=0
 FAIL=0
@@ -600,9 +600,9 @@ pd restart "$SMOKE" >/dev/null 2>"$WORK/state-restart.err"; RC=$?
 if [ "$RC" -eq 0 ] && pd status "$SMOKE" >/dev/null 2>&1 && node -e '
   const fs=require("fs"),[f,expected,old]=process.argv.slice(1),want=JSON.parse(fs.readFileSync(expected))
   for(const p of [f,f+".bak"]){const st=fs.statSync(p);if((st.mode&511)!==384||JSON.stringify(JSON.parse(fs.readFileSync(p)))!==JSON.stringify(want))process.exit(1)}
-  if(String(fs.statSync(f).ino)===old)process.exit(1)' "$STATE" "$WORK/valid-state.json" "$OLD_STATE_INODE"; then
-  pass "valid primary and backup state are preserved and atomically republished at 0600"
-else fail "valid primary and backup state are preserved and atomically republished at 0600" "rc=$RC $(cat "$WORK/state-restart.err")"; fi
+  if(String(fs.statSync(f).ino)!==old)process.exit(1)' "$STATE" "$WORK/valid-state.json" "$OLD_STATE_INODE"; then
+  pass "valid primary and backup state stay untouched at 0600"
+else fail "valid primary and backup state stay untouched at 0600" "rc=$RC $(cat "$WORK/state-restart.err")"; fi
 cmp -s "$ARCHIVE" "$WORK/archive.gz" && pass "valid archived session survives restart byte-for-byte" || fail "valid archived session survives restart byte-for-byte"
 rm -rf "$SMOKE/config/archive"
 pd stop "$SMOKE" >/dev/null 2>&1
@@ -899,6 +899,11 @@ fs.writeFileSync(countFile, String(count))
     }
     throw Error('tracked stub did not exit before liveness sample')
   }
+  if (mode.startsWith('late-state-') && !mode.includes('-untouched-') && count === 2) {
+    const file = smoke + '/config/' + (mode.endsWith('-bak') ? 'session-state.json.bak' : 'session-state.json')
+    if (mode.includes('-remove-')) fs.unlinkSync(file)
+    else fs.writeFileSync(file, JSON.stringify({version:1,sessions:[]}) + (mode.includes('-change-') ? '  ' : ''))
+  }
   if (mode === 'late-archive' && count === 2) {
     const file = smoke + '/config/archive/preview.json.gz'
     const record = JSON.parse(gunzipSync(fs.readFileSync(file)))
@@ -941,6 +946,31 @@ if [ "$RC" -eq 2 ] && [ "$(json "$EDIT_SMOKE/preview.json" pid)" = "$EDIT_PID" ]
   pass "restart still refuses archive changes after post-stop validation without launching"
 else fail "restart still refuses archive changes after post-stop validation without launching" "rc=$RC $(cat "$WORK/stop-edit.err")"; fi
 pd clean "$EDIT_SMOKE" >/dev/null 2>&1
+
+# State bytes and absence join the archive snapshot; none are republished.
+for file in main bak; do
+  for change in untouched change appear remove; do
+    PREVIEW_DAEMON_NODE_DIR="$WORK/validation-node" pd start >"$WORK/stop-edit.out" 2>/dev/null
+    EDIT_SMOKE="$(sed -n 's/^SMOKE=//p' "$WORK/stop-edit.out")"
+    EDIT_PID="$(json "$EDIT_SMOKE/preview.json" pid)"
+    STATE_FILE="$EDIT_SMOKE/config/session-state.json"
+    [ "$file" != bak ] || STATE_FILE="$STATE_FILE.bak"
+    if [ "$change" != appear ]; then
+      printf ' {"version":1,"sessions":[]}\n' >"$STATE_FILE"
+    fi
+    cp "$STATE_FILE" "$WORK/state-before" 2>/dev/null || true
+    validation_mode "late-state-$change-$file" "$EDIT_SMOKE"
+    PREVIEW_DAEMON_NODE_DIR="$WORK/validation-node" pd restart "$EDIT_SMOKE" >"$WORK/stop-edit.out" 2>"$WORK/stop-edit.err"; RC=$?
+    if [ "$change" = untouched ]; then
+      if [ "$RC" -eq 0 ] && cmp -s "$STATE_FILE" "$WORK/state-before"; then
+        pass "restart accepts untouched $file bytes without rewriting"
+      else fail "restart accepts untouched $file bytes without rewriting" "rc=$RC $(cat "$WORK/stop-edit.err")"; fi
+    elif [ "$RC" -eq 2 ] && [ "$(json "$EDIT_SMOKE/preview.json" pid)" = "$EDIT_PID" ] && ! kill -0 "$EDIT_PID" 2>/dev/null && grep -q 'state changed after validation' "$WORK/stop-edit.err"; then
+      pass "restart refuses $file $change after validation without launching"
+    else fail "restart refuses $file $change after validation without launching" "rc=$RC $(cat "$WORK/stop-edit.err")"; fi
+    pd clean "$EDIT_SMOKE" >/dev/null 2>&1
+  done
+done
 
 # Sparse files exercise compressed budgets without allocating hundreds of MiB.
 # The preload records any archive read, so refusal must happen BEFORE reading.

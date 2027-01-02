@@ -1,0 +1,148 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import * as fs from 'node:fs'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { EventEmitter } from 'node:events'
+import { spawnSync } from 'node:child_process'
+import { createStateLockReceipt, readStateLockWaiting } from '../src/state-lock-receipt.js'
+
+const commit = 'a'.repeat(40)
+
+function fixture(t) {
+  const dir = fs.mkdtempSync(join(tmpdir(), 'state-receipt-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const file = join(dir, `state-lock-waiting.${process.pid}.json`)
+  const lifecycle = new EventEmitter()
+  const now = Date.now()
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now })
+  const options = { dir, commit, lifecycle }
+  return { dir, file, lifecycle, now, options, read: () => JSON.parse(fs.readFileSync(file, 'utf8')) }
+}
+
+test('contended receipt starts at five seconds, refreshes at thirty and changes kind immediately', t => {
+  const f = fixture(t)
+  const receipt = createStateLockReceipt({ ...f.options, kind: 'contended' })
+  t.after(receipt.remove)
+  t.mock.timers.tick(4999)
+  assert.equal(fs.existsSync(f.file), false)
+  t.mock.timers.tick(1)
+  const first = f.read()
+  assert.equal(first.pid, process.pid)
+  assert.equal(first.commit, commit)
+  assert.equal(first.kind, 'contended')
+  assert.equal(first.startedAt, new Date(f.now).toISOString())
+  assert.equal(first.updatedAt, new Date(f.now + 5000).toISOString())
+  assert.ok(/^[a-f0-9-]{36}$/.test(first.instance))
+  assert.ok(fs.statSync(f.file).size < 4096)
+  t.mock.timers.tick(30000)
+  const refreshed = f.read()
+  assert.equal(refreshed.updatedAt, new Date(f.now + 35000).toISOString())
+  assert.equal(refreshed.instance, first.instance)
+  assert.equal(refreshed.startedAt, first.startedAt)
+  t.mock.timers.tick(1)
+  receipt.update('error')
+  assert.equal(f.read().kind, 'error')
+  assert.equal(f.read().updatedAt, new Date(f.now + 35001).toISOString())
+  receipt.remove()
+  t.mock.timers.tick(60000)
+  assert.equal(fs.existsSync(f.file), false)
+  assert.equal(f.lifecycle.listenerCount('exit'), 0)
+})
+
+for (const kind of ['unsupported', 'error']) test(`${kind} receipt is immediate; null commit remains visible to status`, t => {
+  const f = fixture(t)
+  const receipt = createStateLockReceipt({ ...f.options, commit: null, kind })
+  t.after(receipt.remove)
+  assert.equal(f.read().commit, null)
+  assert.deepEqual(readStateLockWaiting(f.dir), { pid: process.pid, kind, since: new Date(f.now).toISOString() })
+  f.lifecycle.emit('exit')
+  t.mock.timers.tick(60000)
+  assert.equal(fs.existsSync(f.file), false)
+})
+
+test('kind change before the first contended receipt cancels its delay; removal prevents later writes', t => {
+  const f = fixture(t)
+  const receipt = createStateLockReceipt({ ...f.options, kind: 'contended' })
+  receipt.update('unsupported')
+  assert.equal(f.read().kind, 'unsupported')
+  receipt.remove()
+  receipt.update('error')
+  t.mock.timers.tick(60000)
+  assert.equal(fs.existsSync(f.file), false)
+  assert.equal(f.lifecycle.listenerCount('exit'), 0)
+})
+
+test('start sweeps only receipts whose filename PID is proven dead', t => {
+  const f = fixture(t)
+  for (const name of ['state-lock-waiting.123.json', 'state-lock-waiting.124.json', 'state-lock-waiting.125.json', 'state-lock-waiting.bad.json']) fs.writeFileSync(join(f.dir, name), '{}')
+  const receipt = createStateLockReceipt({ ...f.options, kind: 'error', probe: pid => pid === 123 ? 'dead' : pid === 124 ? 'unverified' : 'alive' })
+  t.after(receipt.remove)
+  assert.equal(fs.existsSync(join(f.dir, 'state-lock-waiting.123.json')), false)
+  for (const name of ['state-lock-waiting.124.json', 'state-lock-waiting.125.json', 'state-lock-waiting.bad.json']) assert.equal(fs.existsSync(join(f.dir, name)), true)
+})
+
+test('write failures log once, keep refreshing and never stop the wait', t => {
+  const f = fixture(t)
+  let calls = 0
+  const logs = []
+  const receipt = createStateLockReceipt({ ...f.options, kind: 'error', files: { ...fs, openSync() { calls++; throw new Error('unwritable') } }, log: { warn: m => logs.push(m) } })
+  t.after(receipt.remove)
+  t.mock.timers.tick(30000)
+  receipt.update('unsupported')
+  assert.equal(calls, 3)
+  assert.equal(logs.length, 1)
+})
+
+for (const bad of ['dead', 'unverified', 'stale', 'future', 'future-start', 'order', 'pid', 'commit', 'kind', 'date', 'instance', 'json', 'oversized', 'directory']) test(`reader ignores ${bad} receipts`, t => {
+  const f = fixture(t)
+  const receipt = createStateLockReceipt({ ...f.options, kind: 'error' })
+  t.after(receipt.remove)
+  const r = f.read()
+  if (bad === 'stale') r.updatedAt = r.startedAt = new Date(f.now - 90000).toISOString()
+  if (bad === 'future') r.updatedAt = new Date(f.now + 1).toISOString()
+  if (bad === 'future-start') r.startedAt = new Date(f.now + 1).toISOString()
+  if (bad === 'order') r.updatedAt = new Date(f.now - 1).toISOString()
+  if (bad === 'pid') r.pid++
+  if (bad === 'commit') r.commit = 'bad'
+  if (bad === 'kind') r.kind = 'bad'
+  if (bad === 'date') r.startedAt = '2027-01-01'
+  if (bad === 'instance') r.instance = ''
+  fs.writeFileSync(f.file, bad === 'json' ? '{' : bad === 'oversized' ? JSON.stringify(r) + ' '.repeat(4097) : JSON.stringify(r))
+  if (bad === 'directory') { fs.unlinkSync(f.file); fs.mkdirSync(f.file) }
+  const probe = () => bad === 'dead' ? 'dead' : bad === 'unverified' ? 'unverified' : 'alive'
+  assert.equal(readStateLockWaiting(f.dir, { probe }), null)
+})
+
+test('reader refuses a symlink to an otherwise valid receipt', t => {
+  const f = fixture(t)
+  const receipt = createStateLockReceipt({ ...f.options, kind: 'error' })
+  t.after(receipt.remove)
+  const target = join(f.dir, 'target.json')
+  fs.renameSync(f.file, target)
+  fs.symlinkSync(target, f.file)
+  assert.equal(readStateLockWaiting(f.dir), null)
+})
+
+test('reader accepts a receipt just younger than ninety seconds and a missing directory', t => {
+  const f = fixture(t)
+  const receipt = createStateLockReceipt({ ...f.options, kind: 'error' })
+  t.after(receipt.remove)
+  assert.equal(readStateLockWaiting(f.dir, { now: f.now + 89999 }).kind, 'error')
+  assert.equal(readStateLockWaiting(join(f.dir, 'missing')), null)
+})
+
+test('real process exit removes its receipt', t => {
+  const f = fixture(t)
+  const module = new URL('../src/state-lock-receipt.js', import.meta.url).href
+  const result = spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import { createStateLockReceipt } from ${JSON.stringify(module)}
+    import { existsSync } from 'node:fs'
+    const [dir] = process.argv.slice(1)
+    createStateLockReceipt({dir, kind:'error'})
+    if (!existsSync(dir + '/state-lock-waiting.' + process.pid + '.json')) process.exit(2)
+    process.exit(0)
+  `, f.dir], { encoding: 'utf8', timeout: 5000, env: { ...process.env, HOME: f.dir, USERPROFILE: f.dir, CHROXY_CONFIG_DIR: f.dir } })
+  assert.equal(result.status, 0, result.stderr)
+  assert.deepEqual(fs.readdirSync(f.dir), [])
+})

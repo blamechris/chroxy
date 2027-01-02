@@ -36,6 +36,7 @@ import {
   assertChroxyTreeReady,
 } from '../src/service.js'
 import { statSync } from 'fs'
+import { createStateLockReceipt } from '../src/state-lock-receipt.js'
 import { satisfiesNodeRange } from '../src/node-runtime-range.js'
 
 const passingProbe = ({ exe }) => ({ ok: true, exe, code: 'ok', version: 'v22.13.0' })
@@ -1125,6 +1126,25 @@ describe('service', () => {
   })
 
   describe('getServiceStatus()', () => {
+    for (const kind of ['contended', 'unsupported', 'error']) {
+      it(`returns a live ${kind} waiter even without a published PID`, t => {
+        const dir = mkdtempSync(join(tmpdir(), 'chroxy-wait-status-'))
+        t.after(() => rmSync(dir, { recursive: true, force: true }))
+        saveServiceState({ installed: true }, dir)
+        const receipt = createStateLockReceipt({ dir, kind: 'error', commit: null })
+        t.after(receipt.remove)
+        receipt.update(kind)
+        const status = getServiceStatus({ configDir: dir })
+        assert.equal(status.running, false)
+        assert.equal(status.pid, null)
+        assert.equal(status.waiting.pid, process.pid)
+        assert.equal(status.waiting.kind, kind)
+        assert.ok(Number.isFinite(Date.parse(status.waiting.since)))
+        receipt.remove()
+        assert.equal(getServiceStatus({ configDir: dir }).waiting, null)
+      })
+    }
+
     it('returns not installed when no state file', () => {
       const dir = mkdtempSync(join(tmpdir(), 'chroxy-status-'))
       try {

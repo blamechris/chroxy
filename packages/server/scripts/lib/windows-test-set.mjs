@@ -606,6 +606,9 @@ export const MUST_RUN_ON_WINDOWS = [
   'tests/state-owner-lifecycle.test.js',
   'tests/state-owner-client.test.js',
   'tests/state-folder-support.test.js',
+  'tests/state-lock-receipt.test.js',
+  'tests/doctor-data-folder-lock.test.js',
+  'tests/cli/server-cmd-state-lock.test.js',
   'tests/runtime-preflight.test.js',
 ]
 

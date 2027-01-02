@@ -8,8 +8,10 @@
  */
 import { mkdirSync, writeFileSync, readFileSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
-import { describe, it, after } from 'node:test'
+import { describe, it, after, mock } from 'node:test'
+import { Command } from 'commander'
 import assert from 'node:assert/strict'
+import { createStateLockReceipt } from '../../src/state-lock-receipt.js'
 import { runCli, makeTempHome } from './__helpers/spawn-cli.js'
 
 describe('chroxy service', () => {
@@ -85,10 +87,55 @@ writeFileSync(process.env.TEST_MANAGER_CALLS, JSON.stringify(process.argv.slice(
     }
   })
 
+  for (const kind of ['contended', 'unsupported', 'error']) {
+    it(`status and start explain a ${kind} waiter without restarting it`, async () => {
+      const isolated = makeTempHome()
+      const configDir = join(isolated.home, '.chroxy')
+      mkdirSync(configDir)
+      writeFileSync(join(configDir, 'service.json'), JSON.stringify({ installed: true }))
+      // A live supervisor PID must not hide its waiting child.
+      writeFileSync(join(configDir, 'supervisor.pid'), String(process.pid))
+      const receipt = createStateLockReceipt({ dir: configDir, kind: 'error', commit: null })
+      receipt.update(kind)
+      try {
+        const status = await runCli(['service', 'status'], { home: isolated.home })
+        assert.equal(status.code, 0, status.stderr)
+        const text = kind === 'contended'
+          ? `Running: Waiting (PID ${process.pid}). Another Chroxy server is using this data folder. Chroxy starts by itself when that server stops.`
+          : `Running: No, but it keeps trying (PID ${process.pid}). It can't lock its data folder; the server log has the reason.`
+        assert.ok(status.stdout.includes(text), status.stdout)
+        assert.equal(status.stdout.includes('Running:    Yes'), false)
+        const start = await runCli(['service', 'start'], { home: isolated.home })
+        assert.equal(start.code, 0, start.stderr)
+        assert.equal(start.stdout.trim(), 'Chroxy is already started and waiting for its data folder. See: chroxy service status')
+        assert.equal(readFileSync(join(configDir, 'supervisor.pid'), 'utf8'), String(process.pid))
+      } finally { receipt.remove(); isolated.cleanup() }
+    })
+  }
+
   // Skipped: actually installing a system service mutates ~/Library or
   // /etc/systemd. Re-enable manually when triaging install-cmd regressions.
   it.skip('service install registers a launchd plist', async () => {
     const r = await runCli(['service', 'install'], { home })
     assert.equal(r.code, 0)
   })
+})
+
+it('start leaves an unpublished waiter alone without calling the service manager', async t => {
+  let starts = 0
+  const handle = mock.module('../../src/service.js', { namedExports: {
+    getServiceStatus: () => ({ installed: true, running: false, pid: null, waiting: { pid: 123, kind: 'contended' } }),
+    startService: () => { starts++ },
+  } })
+  t.after(() => handle.restore())
+  const output = [], exits = []
+  t.mock.method(console, 'log', message => output.push(message))
+  t.mock.method(process, 'exit', code => exits.push(code))
+  const { registerServiceCommand } = await import('../../src/cli/service-cmd.js')
+  const program = new Command()
+  registerServiceCommand(program)
+  await program.parseAsync(['service', 'start'], { from: 'user' })
+  assert.equal(starts, 0)
+  assert.deepEqual(exits, [])
+  assert.deepEqual(output, ['Chroxy is already started and waiting for its data folder. See: chroxy service status'])
 })

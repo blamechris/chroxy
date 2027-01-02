@@ -54,6 +54,7 @@ For essential dev workflow, see [CLAUDE.md](/CLAUDE.md).
 | StateFileWriter | `src/state-file-writer.js` | Session-state rotation and publication |
 | StateOwner | `src/state-owner.js` | Dormant keeper client: acquisition, write acknowledgements and loss notification |
 | StateKeeper | `src/state-keeper.js` | Standalone runtime probe and opt-in state-family lock/writer process |
+| StateLockReceipt | `src/state-lock-receipt.js` | Waiting receipt writer and bounded reader, used by service status; startup does not write receipts yet |
 | StateFolderSupport | `src/state-folder-support.js` | Local/network filesystem support classification |
 | WindowsAcl | `src/windows-acl.js` | Built-ins-only owner ACL stamping, shared with platform utilities |
 | SessionTimeoutManager | `src/session-timeout-manager.js` | Session idle timeout management |
@@ -77,6 +78,12 @@ The state-owner/keeper toolkit is dormant in server startup (Refs #10318). Its
 exclusive lock and writer cover only `session-state.json`, its `.bak` and their
 temporary files. Configuration, credentials, archives, schedules and environment
 files are outside that scope. The runtime probe remains independently runnable.
+`chroxy doctor` classifies the data folder without taking its lock or creating it,
+including when only its parent exists. Service commands can show a live waiting
+receipt, but ordinary startup does not create one yet. Preview restarts preserve
+the state files byte for byte and refuse if either file appears, disappears or
+changes after validation. Config-directory migration skips lock files, waiting
+receipts and temporary publication files; it does not acquire locks yet.
 A 30 MB state used about 290 MB of keeper memory, held for the server's whole life.
 Older servers ignore the lock; installing this toolkit alone does not prevent
 two ordinary servers from using the same data folder.
@@ -507,6 +514,7 @@ evicting history no longer loses it.
 | `state-file-writer.js` | Session-state rotation and publication |
 | `state-owner.js` | Dormant keeper client and IPC write acknowledgements |
 | `state-keeper.js` | Runtime probe and opt-in state-family lock/writer |
+| `state-lock-receipt.js` | Waiting receipt lifecycle and bounded service-status reader; not called by startup yet |
 | `state-folder-support.js` | Filesystem support classification |
 | `windows-acl.js` | Shared owner ACL implementation and SID cache |
 | `session-timeout-manager.js` | Session idle timeout management |

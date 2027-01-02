@@ -7,6 +7,7 @@ import { fileURLToPath } from 'url'
 import { configDir, configPath } from './config-dir.js'
 import { compareNodeVersions, parseNodeVersion, NODE_RANGE_TEXT } from './node-runtime-range.js'
 import { keeperScriptFor, probeRuntimeSync, RuntimeRefusedError } from './runtime-preflight.js'
+import { readStateLockWaiting } from './state-lock-receipt.js'
 
 export const SERVICE_OPTIONS_NOTICE = 'Node.js options set in the service are not checked'
 export function hasServiceOptions(content) {
@@ -1380,30 +1381,31 @@ export function stopService(options = {}) {
  * Check if the service is currently running by checking PID file.
  * @param {object} [options]
  * @param {string} [options.configDir] - Override config dir for testing
- * @returns {{ installed: boolean, running: boolean, pid: number|null, stale: boolean }}
+ * @returns {{ installed: boolean, running: boolean, pid: number|null, stale: boolean, waiting: object|null }}
  */
 export function getServiceStatus(options = {}) {
   const configDir = options.configDir || defaultConfigDir()
   const state = loadServiceState(configDir)
+  const waiting = readStateLockWaiting(configDir)
 
   if (!state) {
-    return { installed: false, running: false, pid: null, stale: false }
+    return { installed: false, running: false, pid: null, stale: false, waiting }
   }
 
   const pidFile = join(configDir, 'supervisor.pid')
   if (!existsSync(pidFile)) {
-    return { installed: true, running: false, pid: null, stale: false }
+    return { installed: true, running: false, pid: null, stale: false, waiting }
   }
 
   let pid
   try {
     pid = parseInt(readFileSync(pidFile, 'utf-8').trim(), 10)
   } catch {
-    return { installed: true, running: false, pid: null, stale: false }
+    return { installed: true, running: false, pid: null, stale: false, waiting }
   }
 
   if (isNaN(pid)) {
-    return { installed: true, running: false, pid: null, stale: false }
+    return { installed: true, running: false, pid: null, stale: false, waiting }
   }
 
   // Check if process is alive (signal 0 = check existence only)
@@ -1422,6 +1424,7 @@ export function getServiceStatus(options = {}) {
     running: alive,
     pid: alive ? pid : null,
     stale: !alive,
+    waiting,
   }
 }
 
@@ -1448,7 +1451,7 @@ export async function getFullServiceStatus(options = {}) {
   }
 
   // If running, try health endpoint
-  if (status.running) {
+  if (status.running && !status.waiting) {
     try {
       // Parse port: prefer config.json, then connection.json URL, then default (#745)
       let port = 8765
