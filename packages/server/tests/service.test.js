@@ -771,6 +771,11 @@ describe('service', () => {
         "exec /n/node /x/cli.js 'start'",
         'exec /n/node /x/cli.js "start" --no-supervisor',
         "exec /n/node /x/cli.js start # it's the default",
+        'exec /n/node 2>&1 /x/cli.js start',
+        'exec /n/node >/dev/null 2>&1 /x/cli.js start',
+        'exec /n/node &>/log /x/cli.js start',
+        'exec /n/node >|/log 3<&0 /x/cli.js start',
+        "exec /n/node --title 'a;b|c&d' /x/cli.js start",
         'exec /n/node --title "start" /x/cli.js start',
         'exec /n/node --title start /x/cli.js start --name start',
       ]) assert.deepEqual(parseWrapperExecTarget(line), expected, line)
