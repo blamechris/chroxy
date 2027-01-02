@@ -2,15 +2,13 @@
  * StdinDisabledBanner tests (#3595)
  *
  * Verifies the banner renders only when the active session has the latched
- * `stdinForwardingDisabled` flag and that the restart button forwards the
- * active sessionId to the parent's `onRestart` handler (which destroys the
- * broken session and re-creates it with the same cwd / name / provider).
- *
- * Mirrors `packages/dashboard/src/components/StdinDisabledBanner.test.tsx`.
+ * `stdinForwardingDisabled` flag and that Start new session forwards the
+ * active sessionId to the parent's `onRestart` handler.
  */
 import React from 'react';
 import { act } from 'react';
 import renderer from 'react-test-renderer';
+import { Text } from 'react-native';
 import { StdinDisabledBanner } from '../StdinDisabledBanner';
 
 describe('StdinDisabledBanner', () => {
@@ -18,22 +16,27 @@ describe('StdinDisabledBanner', () => {
     let component: renderer.ReactTestRenderer;
     act(() => {
       component = renderer.create(
-        <StdinDisabledBanner visible sessionId="s1" onRestart={jest.fn()} />
+        <StdinDisabledBanner visible available sessionId="s1" onRestart={jest.fn()} />
       );
     });
 
     const banner = component!.root.findByProps({ testID: 'stdin-disabled-banner' });
     expect(banner).toBeTruthy();
 
-    const json = JSON.stringify(component!.toJSON());
-    expect(json).toContain('Stdin forwarding lost');
+    const message = 'This session can no longer receive messages. It stays open. Both sessions will share a folder. The original session may still be changing the same files.';
+    expect(banner.findByProps({ testID: 'stdin-disabled-guidance' }).props.accessibilityLabel).toBe(message);
+    expect(banner.findAllByType(Text).some(node => node.props.children === message)).toBe(true);
+    const button = banner.findByProps({ testID: 'stdin-disabled-restart-button' });
+    expect(button.props.accessibilityLabel).toBe('Start new session');
+    expect(button.props.style.minHeight).toBeGreaterThanOrEqual(44);
+    expect(button.findByType(Text).props.children).toBe('Start new session');
   });
 
   it('renders nothing when visible is false', () => {
     let component: renderer.ReactTestRenderer;
     act(() => {
       component = renderer.create(
-        <StdinDisabledBanner visible={false} sessionId="s1" onRestart={jest.fn()} />
+        <StdinDisabledBanner visible={false} available sessionId="s1" onRestart={jest.fn()} />
       );
     });
 
@@ -44,7 +47,7 @@ describe('StdinDisabledBanner', () => {
     let component: renderer.ReactTestRenderer;
     act(() => {
       component = renderer.create(
-        <StdinDisabledBanner visible sessionId={null} onRestart={jest.fn()} />
+        <StdinDisabledBanner visible available sessionId={null} onRestart={jest.fn()} />
       );
     });
 
@@ -58,11 +61,11 @@ describe('StdinDisabledBanner', () => {
     let component: renderer.ReactTestRenderer;
     act(() => {
       component = renderer.create(
-        <StdinDisabledBanner visible sessionId="s1" onRestart={jest.fn()} />
+        <StdinDisabledBanner visible available sessionId="s1" onRestart={jest.fn()} />
       );
     });
 
-    const banner = component!.root.findByProps({ testID: 'stdin-disabled-banner' });
+    const banner = component!.root.findByProps({ testID: 'stdin-disabled-guidance' });
     expect(banner.props.accessibilityRole).toBe('alert');
     expect(banner.props.accessibilityLiveRegion).toBe('polite');
   });
@@ -72,7 +75,7 @@ describe('StdinDisabledBanner', () => {
     let component: renderer.ReactTestRenderer;
     act(() => {
       component = renderer.create(
-        <StdinDisabledBanner visible sessionId="s1" onRestart={onRestart} />
+        <StdinDisabledBanner visible available sessionId="s1" onRestart={onRestart} />
       );
     });
 

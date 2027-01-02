@@ -204,6 +204,12 @@ describe('sessionChromeItemFacts: what the bar names on the real declarations', 
     expect(['error', 'action', 'warning']).toContain(s.top?.severity);
   });
 
+  it('explains the message problem in the collapsed bar and its spoken label', () => {
+    const s = screenSummary({}, ['stdin-disabled', 'lan-warning']);
+    expect(s.text).toBe('2 notices · Action needed: Session can’t receive messages');
+    expect(noticesAccessibilityLabel(s, false)).toBe(`${s.text}. Collapsed`);
+  });
+
   it('observer + LAN: another device driving needs action (it has a take-over)', () => {
     const s = screenSummary({}, ['observer', 'lan-warning']);
     expect(s.text).toBe('2 notices · Action needed: Another device is driving');

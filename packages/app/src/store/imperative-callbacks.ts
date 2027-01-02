@@ -68,6 +68,22 @@ const callbacks: CallbackStore = {
   gitCommit: null,
 };
 
+// Several source sessions can have creates in flight. Only the requesting
+// screen gets the outcome, never the raw message or another create's reply.
+type CreateReply = (outcome: 'created' | 'declined') => void;
+const createReplies = new Map<string, CreateReply>();
+
+export function watchCreateReply(requestId: string, reply: CreateReply): () => void {
+  createReplies.set(requestId, reply);
+  return () => { createReplies.delete(requestId); };
+}
+
+export function takeCreateReply(requestId: string): CreateReply | undefined {
+  const reply = createReplies.get(requestId);
+  createReplies.delete(requestId);
+  return reply;
+}
+
 export function getCallback<K extends CallbackName>(name: K): CallbackSignatures[K] | null {
   return callbacks[name];
 }
@@ -77,6 +93,7 @@ export function setCallback<K extends CallbackName>(name: K, fn: CallbackSignatu
 }
 
 export function clearAllCallbacks(): void {
+  createReplies.clear();
   for (const name of CALLBACK_NAMES) {
     callbacks[name] = null;
   }
