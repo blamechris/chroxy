@@ -972,7 +972,7 @@ describe('Supervisor', () => {
       assert.deepEqual(child.send.mock.calls.map(c => c.arguments[0].type), ['drain'], 'healthy control must drain')
       child.send.mock.resetCalls()
       supervisor._draining = false
-      supervisor._deployAttempt = { id: Symbol('prior'), failures: 1, stableTimer: null }
+      supervisor._deployAttempt = { failures: 1, stableTimer: null }
       const before = process.env.NODE_OPTIONS
       process.env.NODE_OPTIONS = '--require /missing/preload.cjs'
       try {
@@ -1022,7 +1022,7 @@ describe('Supervisor', () => {
         supervisor.startChild()
         const child = supervisor.lastChild
         child.simulateReady()
-        const priorDeploy = supervisor._deployAttempt = { id: Symbol('prior'), failures: 1, stableTimer: null }
+        const priorDeploy = supervisor._deployAttempt = { failures: 1, stableTimer: null }
         const before = existsSync(join(tmpDir, 'known-good-ref'))
         supervisor._preflight = async () => {
           if (failure === 'probe exception') throw new Error('test probe exception')
@@ -1402,7 +1402,7 @@ describe('Supervisor', () => {
       assert.equal(supervisor._rollbackCalls.length, 0)
     })
 
-    it('forced retirement after drain timeout never counts', async (t) => {
+    it("a retired child's exit is not counted after drain timeout", async (t) => {
       t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1000 })
       const { supervisor } = setup()
       supervisor.startChild()
@@ -1411,6 +1411,17 @@ describe('Supervisor', () => {
       t.mock.timers.tick(30000)
       assert.equal(supervisor.lastChild.kill.mock.calls.length, 1)
       supervisor.lastChild.simulateExit(null, 'SIGTERM')
+      assert.equal(supervisor._deployAttempt.failures, 0)
+    })
+
+    it('retiring a replacement does not count against its old attempt', async () => {
+      const { supervisor } = setup()
+      const child = await deploy(supervisor)
+      child.simulateReady()
+      const prior = supervisor._deployAttempt
+      await supervisor.restartChild()
+      child.simulateExit(0, 'SIGTERM')
+      assert.equal(prior.failures, 0, 'a deliberate exit must not count on the retired attempt')
       assert.equal(supervisor._deployAttempt.failures, 0)
     })
 
@@ -1452,7 +1463,7 @@ describe('Supervisor', () => {
       const prior = supervisor._deployAttempt
       assert.equal(prior.failures, 1)
       await deploy(supervisor)
-      assert.notEqual(supervisor._deployAttempt.id, prior.id)
+      assert.notEqual(supervisor._deployAttempt, prior)
       assert.equal(supervisor._deployAttempt.failures, 0)
       supervisor.lastChild.simulateExit(1)
       assert.equal(supervisor._deployAttempt.failures, 1)
@@ -1544,6 +1555,28 @@ describe('Supervisor', () => {
       assert.ok(supervisor._deployAttempt === current, 'retired attempt must not validate a new deploy')
     })
 
+    it('a retiring child cannot rearm or complete its old validation before exit', async (t) => {
+      t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1000 })
+      const callbacks = []
+      const setTimer = globalThis.setTimeout
+      t.mock.method(globalThis, 'setTimeout', (callback, delay, ...args) => {
+        if (delay === 60000) callbacks.push(callback)
+        return setTimer(callback, delay, ...args)
+      })
+      const { supervisor } = setup()
+      const child = await deploy(supervisor)
+      child.simulateReady()
+      const prior = supervisor._deployAttempt
+      const timer = prior.stableTimer
+      await supervisor.restartChild()
+      const current = supervisor._deployAttempt
+      callbacks[0]()
+      assert.equal(supervisor._deployAttempt, current, 'a queued callback cannot validate the next deploy')
+      child.simulateReady()
+      assert.ok(prior.stableTimer === timer, 'a retiring child cannot rearm its old attempt')
+      child.simulateExit(0, 'SIGTERM')
+    })
+
     it('a late drain_complete from a retired child cannot stop its replacement', async () => {
       const { supervisor } = setup()
       supervisor.startChild()
@@ -1558,6 +1591,37 @@ describe('Supervisor', () => {
       assert.equal(child.kill.mock.calls.length, 0)
       child.simulateDrainComplete()
       child.simulateExit(0, 'SIGTERM')
+    })
+
+    it('a late exit from a retired child cannot reset its replacement', async () => {
+      const { supervisor } = setup()
+      supervisor.startChild()
+      const old = supervisor.lastChild
+      const child = await deploy(supervisor)
+      child.simulateReady()
+      const attempt = supervisor._deployAttempt
+      const timer = attempt.stableTimer
+      const restarts = supervisor._metrics.totalRestarts
+      old.emit('exit', 1, null)
+      assert.ok(supervisor._child === child, 'the replacement must remain current')
+      assert.equal(supervisor._childReady, true)
+      assert.equal(supervisor._metrics.totalRestarts, restarts)
+      assert.equal(attempt.stableTimer, timer)
+      assert.equal(attempt.failures, 0)
+    })
+
+    it('shutdown cancels the deploy stability timer', async () => {
+      const { supervisor } = setup()
+      const child = await deploy(supervisor)
+      child.simulateReady()
+      const timer = supervisor._deployAttempt.stableTimer
+      try {
+        await supervisor.shutdown('SIGTERM')
+        assert.equal(timer._destroyed, true, 'shutdown must cancel pending deploy validation')
+      } finally {
+        clearTimeout(timer)
+        child.simulateExit(0, 'SIGTERM')
+      }
     })
   })
 

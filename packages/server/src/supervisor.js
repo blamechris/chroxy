@@ -126,10 +126,10 @@ export class Supervisor extends EventEmitter {
     // Deploy rollback tracking
     this._nodeArgs = [...process.execArgv]
     this._deployAttempt = null
-    this._retiringChildren = new WeakSet()
     this._rollbackHeads = new Set()
-    this._rollbackHeadUnknown = false
-    this._rememberDeployHead()
+    this._rollbackHeadUnknown = new Set()
+    this._startupHeadCapture = this._rememberDeployHead()
+    this._pendingDeployHeadCapture = null
 
     this._metrics = {
       startedAt: Date.now(),
@@ -143,14 +143,20 @@ export class Supervisor extends EventEmitter {
     this._pushStoragePath = config.pushStoragePath || configPath('push-tokens.json')
   }
 
-  _rememberDeployHead() {
+  _rememberDeployHead(captures = [{}]) {
     try {
-      const head = execFileWithGitConfigSync('git', ['rev-parse', '--verify', 'HEAD^{commit}'], { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
+      const head = execFileWithGitConfigSync('git', ['rev-parse', '--verify', 'HEAD^{commit}'], { encoding: 'utf-8', timeout: 5000, stdio: ['ignore', 'pipe', 'pipe'] }).trim()
       if (!head) throw new Error('Missing HEAD')
       this._rollbackHeads.add(head)
-    } catch {
-      this._rollbackHeadUnknown = true
+      for (const capture of captures) this._rollbackHeadUnknown.delete(capture)
+    } catch (err) {
+      for (const capture of captures) this._rollbackHeadUnknown.add(capture)
+      // Only an install that has used `chroxy deploy` can roll back.
+      if (!existsSync(this._knownGoodFile)) return captures
+      const reason = (err.cause?.code || err.code || err.message || String(err)).split('\n')[0]
+      this._log.warn(`Couldn't read the current version from git (${reason}). Rolling back stays off until this works.`)
     }
+    return captures
   }
 
   _publishDiscovery() {
@@ -662,7 +668,10 @@ export class Supervisor extends EventEmitter {
     childEnv.CHROXY_SUPERVISOR_STDOUT_TTY = this._stdoutIsTerminal() ? '1' : '0'
     this._log.info(`Starting server child (attempt ${this._restartCount + 1})`)
     this._metrics.childStartedAt = Date.now()
-    this._rememberDeployHead()
+    const headCaptures = this._rememberDeployHead()
+    if (!this._childHasRun) headCaptures.push(...this._startupHeadCapture)
+    if (this._pendingDeployHeadCapture) headCaptures.push(...this._pendingDeployHeadCapture)
+    this._pendingDeployHeadCapture = null
 
     this._child = this._fork(childScript, [], {
       env: childEnv,
@@ -710,6 +719,9 @@ export class Supervisor extends EventEmitter {
         this._publishDiscovery()
       }
       if (msg.type === 'ready') {
+        // Retry only this child's captures, once. Older unresolved captures still bind.
+        if (headCaptures.some(capture => this._rollbackHeadUnknown.has(capture))) this._rememberDeployHead(headCaptures)
+        headCaptures.length = 0
         this._log.info('Server child is ready')
         this._childReady = true
         this._ownsDiscovery = true
@@ -730,10 +742,10 @@ export class Supervisor extends EventEmitter {
         this._stopStandbyServer()
         this.emit('child_ready')
 
-        if (deployAttempt && this._deployAttempt === deployAttempt && !this._retiringChildren.has(child)) {
+        if (deployAttempt && this._deployAttempt === deployAttempt) {
           clearTimeout(deployAttempt.stableTimer)
           deployAttempt.stableTimer = setTimeout(() => {
-            if (this._child !== child || this._deployAttempt !== deployAttempt || this._retiringChildren.has(child)) return
+            if (this._child !== child || this._deployAttempt !== deployAttempt) return
             this._deployAttempt = null
             this._log.info('Deploy child stayed ready for 60s, clearing validation')
           }, DEPLOY_STABLE_MS)
@@ -802,7 +814,7 @@ export class Supervisor extends EventEmitter {
         this.emit('child_exit', { code, signal })
 
         // Deploy crash detection
-        if (deployAttempt && this._deployAttempt === deployAttempt && !this._retiringChildren.has(child)) {
+        if (deployAttempt && this._deployAttempt === deployAttempt) {
           deployAttempt.failures++
           this._log.error(`Deploy crash detected (${deployAttempt.failures}/${MAX_DEPLOY_FAILURES}) — child lasted ${Math.round(childUptimeMs / 1000)}s`)
 
@@ -1053,10 +1065,9 @@ export class Supervisor extends EventEmitter {
       this._probeAbort = null
     }
 
-    this._rememberDeployHead()
+    this._pendingDeployHeadCapture = this._rememberDeployHead()
     clearTimeout(this._deployAttempt?.stableTimer)
-    this._deployAttempt = { id: Symbol('deploy'), failures: 0, stableTimer: null }
-    this._retiringChildren.add(child)
+    this._deployAttempt = { failures: 0, stableTimer: null }
     this._draining = true
     this._log.info('Graceful restart: sending drain to child')
     this._child.send({ type: 'drain', timeout: DRAIN_TIMEOUT })
@@ -1130,7 +1141,7 @@ export class Supervisor extends EventEmitter {
         return false
       }
 
-      const repoRoot = execFileWithGitConfigSync('git', ['rev-parse', '--show-toplevel'], { encoding: 'utf-8' }).trim()
+      const repoRoot = execFileWithGitConfigSync('git', ['rev-parse', '--show-toplevel'], { encoding: 'utf-8', timeout: 5000 }).trim()
       if (!repoRoot) {
         this._log.error('Failed to determine git repository root, cannot rollback')
         return false
@@ -1142,7 +1153,7 @@ export class Supervisor extends EventEmitter {
       // immediately before/after writing the ref file.
       let refFullSha
       try {
-        refFullSha = execFileWithGitConfigSync('git', ['rev-parse', '--verify', `${ref}^{commit}`], { encoding: 'utf-8', cwd: repoRoot, stdio: ['ignore', 'pipe', 'pipe'] }).trim()
+        refFullSha = execFileWithGitConfigSync('git', ['rev-parse', '--verify', `${ref}^{commit}`], { encoding: 'utf-8', timeout: 5000, cwd: repoRoot, stdio: ['ignore', 'pipe', 'pipe'] }).trim()
       } catch {
         this._log.error(`Known-good ref "${ref}" does not resolve to a git commit; refusing rollback`)
         return false
@@ -1150,13 +1161,13 @@ export class Supervisor extends EventEmitter {
 
       let knownGoodTags = ''
       try {
-        knownGoodTags = execFileWithGitConfigSync('git', ['tag', '--list', 'known-good-*'], { encoding: 'utf-8', cwd: repoRoot }).trim()
+        knownGoodTags = execFileWithGitConfigSync('git', ['tag', '--list', 'known-good-*'], { encoding: 'utf-8', timeout: 5000, cwd: repoRoot }).trim()
       } catch {}
       const tags = knownGoodTags ? knownGoodTags.split('\n').filter(Boolean) : []
       let matched = false
       for (const tag of tags) {
         try {
-          const tagSha = execFileWithGitConfigSync('git', ['rev-parse', '--verify', `${tag}^{commit}`], { encoding: 'utf-8', cwd: repoRoot, stdio: ['ignore', 'pipe', 'pipe'] }).trim()
+          const tagSha = execFileWithGitConfigSync('git', ['rev-parse', '--verify', `${tag}^{commit}`], { encoding: 'utf-8', timeout: 5000, cwd: repoRoot, stdio: ['ignore', 'pipe', 'pipe'] }).trim()
           if (tagSha === refFullSha) {
             matched = true
             break
@@ -1170,18 +1181,20 @@ export class Supervisor extends EventEmitter {
         return false
       }
 
-      const git = (args) => execFileWithGitConfigSync('git', args, { encoding: 'utf-8', cwd: repoRoot, stdio: ['ignore', 'pipe', 'pipe'] })
-      const floor = this._rollbackHeadUnknown
+      const git = (args) => execFileWithGitConfigSync('git', args, { encoding: 'utf-8', timeout: 5000, cwd: repoRoot, stdio: ['ignore', 'pipe', 'pipe'] })
+      const floor = this._rollbackHeadUnknown.size
         ? { ok: false, reason: 'cannot-tell' }
         : [...this._rollbackHeads].map(fromSha => checkRollbackTarget({ fromSha, toSha: refFullSha, git })).find(result => !result.ok)
       if (floor) {
-        this._log.error(`Rollback refused: ${floor.reason}`)
+        this._log.error(floor.reason === 'cannot-tell'
+          ? `Can't roll back: git could not confirm that the earlier version is compatible. Chroxy stays on the current version. Check git in ${repoRoot}, then restart Chroxy or deploy a fixed version.`
+          : "Can't roll back: the earlier version can't safely use this data folder. Deploy a fixed version instead.")
         return false
       }
 
       let originalBranch = 'unknown'
       try {
-        originalBranch = execFileWithGitConfigSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { encoding: 'utf-8', cwd: repoRoot }).trim()
+        originalBranch = execFileWithGitConfigSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { encoding: 'utf-8', timeout: 5000, cwd: repoRoot }).trim()
       } catch {}
 
       this._log.info(`Rolling back to known-good commit: ${ref.slice(0, 8)}`)

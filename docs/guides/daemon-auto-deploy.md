@@ -17,7 +17,18 @@ A refused preflight preserves the earlier attempt.
 The supervisor refuses rollback when Git cannot establish compatibility, or when
 the target's tracked `packages/server/state-lock-protocol` value differs from one
 seen at supervisor startup, a child fork, or any accepted deploy. A commit without that file
-imposes no protocol requirement. Once the deployed tree includes the file,
+imposes no protocol requirement. A failed HEAD read disables rollback, with a
+warning if `chroxy deploy` has been used here. It is retried once when that child reports ready; the first child's
+ready also retries a failed startup read. A successful retry restores rollback
+only for those captures. A later child's successful read cannot clear an older
+unrecovered capture: check git in the checkout, then restart Chroxy or deploy a
+fixed version. An incompatible target requires deploying a fixed version instead.
+Each git read the supervisor makes here has a 5-second timeout; the rollback's
+checkout has none, so it is never cut off halfway. Its four
+config reads each have their existing 5-second limit, so one read can
+take up to 25 seconds (20 seconds for config, then 5 for the command). A rollback
+can make several reads, depending on the number of tags and remembered commits.
+Once the deployed tree includes the file,
 `chroxy deploy` requires `supervisorRollbackFloor: 1` and the supervisor's PID in
 `connection.json` before tagging or signalling. An older supervisor needs a full
 stop and start first.

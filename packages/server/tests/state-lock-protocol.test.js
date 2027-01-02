@@ -112,7 +112,7 @@ describe('rollback protocol floor', () => {
     assert.equal(supervisor._rollbackToKnownGood(), false)
     assert.equal(git(['rev-parse', 'HEAD']), locked)
   })
-  it('an unreadable startup HEAD remains unknown after Git becomes available', () => {
+  it('an unreadable startup HEAD blocks rollback before its ready retry', () => {
     const empty = join(dir, 'outside-repo')
     mkdirSync(empty)
     const oldGitDir = process.env.GIT_DIR
