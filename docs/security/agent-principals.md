@@ -141,7 +141,9 @@ so presenting an agent token has no effect.
 - **Separate limits:** principal application messages share a 120-per-minute sliding
   window per principal id, across all its connections and request types. Principal
   unauthenticated sign-in attempts have a separate 120-per-minute sliding window per
-  trusted source address, counting successful attempts too. Failed principal sign-ins
+  trusted source address, counting successful attempts too. Per-token backoff is checked
+  first; attempts refused by that backoff do not charge the address window. Many distinct
+  bad tokens still consume the address budget. Failed principal sign-ins
   use their own exponential backoff (1 second through 60 seconds). Each map holds at
   most 10,000 keys; sliding windows retain at most 120 timestamps per key. Principal
   buckets neither consume nor reset owner-client budgets on the same address. At most
@@ -924,11 +926,12 @@ broadcast frames carry no per-session sequence; `request_full_history` has no
   session names retain their current-state meaning under the name projection below. Existing sidecars
   without reader metadata start current readers at the head. Reader metadata is written
   durably before it is used; an unconfirmed write stops delivery under that journal id.
-- **Session names:** the existing persisted `nameOrigin` fact is reused. `explicit`,
+- **Session names:** the existing persisted `nameOrigin` fact is reused. `declared`, `explicit`,
   `project` and generated `default` names are shown (redacted and bounded to 200
   characters). `prompt`, missing and unrecognized origins show the neutral name
   `Session`. First-message labels and semantic-title upgrades keep their `prompt`
-  origin; a manual rename sets `explicit`. Old state files still load with unknown
+  origin; a manual rename sets `explicit`. Scheduled-task and chosen takeover names
+  use `declared`, which is visible to agents but keeps the existing signal-relay fallback. Old state files still load with unknown
   provenance. The roster collector and outgoing snapshot apply the same projection.
   Journal recording projects session-name metadata, and page/replay/live delivery
   projects it again from the current session entry, including events from existing
@@ -1150,7 +1153,9 @@ line means no effect. Credential creation and those effects remain disabled.
   a minute is written before authentication. Later accepted sign-ins in that window
   reserve a counted record, flushed at the window end and shutdown. At most 256
   principal windows are retained; when neither a line nor a counter can be recorded,
-  authentication is refused with `audit_unavailable`. A valid credential at its eight
+  authentication is refused with `audit_unavailable`. The same reason applies when logging
+  is already unavailable before validation of an otherwise live credential on loopback;
+  this refusal does not count toward failure backoff. A valid credential at its eight
   open-connection cap receives `connection_limit`. Refused known
   credentials carry their stored principal id, label and reason (including expiry,
   revocation, disable, peer, protocol and connection-cap refusals). Unknown attempts
@@ -1159,13 +1164,14 @@ line means no effect. Credential creation and those effects remain disabled.
 - **Refused requests:** `action: request` carries `requestType` and the reason. A type
   in the dispatch roster keeps its type; all other types are recorded as `unknown`.
   No request body or message text is copied into these records.
-- **Reads:** counters are per principal and session across connections. Each admitted subscribe, page or
-  snapshot request counts once per session, including empty snapshots; every replay
+- **Reads:** counters are per principal and session across connections. Each admitted subscribe, page, input-status query or
+  snapshot request counts once per session; snapshots resolving to no sessions count once
+  under a null session id; every replay
   and live subscription event counts once more. Counters flush once a minute
   and on server shutdown, independently of disconnects. They hold at most 4,096 keys; a read
   needing another key is refused with `audit_unavailable` until space is available;
   subscriptions end with that reason. Multi-session requests reserve all counters or none. Failed flushes retain the
-  counts for up to five attempts; shutdown makes a final attempt and stops retry timers.
+  counts for up to five attempts, then emit one fixed warning with the lost read count; shutdown makes a final attempt and stops retry timers.
   These are admission/delivery-attempt counts, not
   acknowledgements from the reader.
 - **Volume:** identical refusals (principal, action, request type and reason) collapse

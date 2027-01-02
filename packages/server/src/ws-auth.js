@@ -173,7 +173,18 @@ export function handleAuthMessage(ctx, ws, msg) {
   if (!client || client.authenticated) return false
   if (msg.type !== 'auth') return false
 
-  const tokenIsKnown = !authRequired || isTokenValid(msg.token)
+  // Validate the envelope before any credential lookup or classification.
+  const authParsed = AuthSchema.safeParse(msg)
+  if (!authParsed.success) {
+    send(ws, { type: 'auth_fail', reason: 'invalid_message' })
+    ws.close()
+    return true
+  }
+  const authData = authParsed.data
+
+  // Only reserved-prefix credentials need classification before backoff.
+  let tokenIsKnown = !authRequired
+  if (!tokenIsKnown && isPrincipalToken(msg.token)) tokenIsKnown = isTokenValid(msg.token)
   const principalAttempt = !tokenIsKnown && isPrincipalToken(msg.token)
   const auditor = ctx.principalAuditor ?? principalAuditor
   const auditRefusal = (reason, known) => {
@@ -188,27 +199,7 @@ export function handleAuthMessage(ctx, ws, msg) {
   const rateLimitKey = principalAttempt
     ? `${address}\u0000${createHash('sha256').update(msg.token).digest('hex').slice(0, 16)}`
     : address
-  if (principalAttempt) {
-    client.principalTokenPresented = true
-    if (ctx.principalConnectionLimiter.check(address).allowed !== true) {
-      auditRefusal('rate_limited')
-      send(ws, { type: 'auth_fail', reason: 'rate_limited' })
-      ws.close()
-      return true
-    }
-  }
-
-
-  // Validate auth message shape
-  const authParsed = AuthSchema.safeParse(msg)
-  if (!authParsed.success) {
-    auditRefusal('invalid_message')
-    send(ws, { type: 'auth_fail', reason: 'invalid_message' })
-    ws.close()
-    return true
-  }
-  const authData = authParsed.data
-
+  if (principalAttempt) client.principalTokenPresented = true
 
   // Check rate limit before processing auth.
   //
@@ -229,6 +220,15 @@ export function handleAuthMessage(ctx, ws, msg) {
     ws.close()
     return true
   }
+
+  // Backed-off credentials do not consume the address-wide attempt budget.
+  if (principalAttempt && ctx.principalConnectionLimiter.check(address).allowed !== true) {
+    auditRefusal('rate_limited')
+    send(ws, { type: 'auth_fail', reason: 'rate_limited' })
+    ws.close()
+    return true
+  }
+  if (!principalAttempt && !tokenIsKnown) tokenIsKnown = isTokenValid(msg.token)
 
   // An agent principal is recognised ONLY here, ONLY when the token is not one of the
   // existing classes, and ONLY from a loopback peer. Resolved before anything else so the
@@ -366,6 +366,16 @@ export function handleAuthMessage(ctx, ws, msg) {
 
     onAuthSuccess(ws, client)
     if (principal === null) log.info(`Client ${client.id} authenticated`)
+    return true
+  }
+
+  // A live credential still cannot enter while activity logging is unavailable.
+  // Cached metadata is inspected only for loopback principal attempts.
+  if (principalAttempt && isLoopbackConnection(client) &&
+      ctx.principalStore?.inspectCredential(msg.token, { reload: false })?.state === 'audit_unavailable') {
+    auditRefusal('audit_unavailable')
+    send(ws, { type: 'auth_fail', reason: 'audit_unavailable' })
+    ws.close()
     return true
   }
 

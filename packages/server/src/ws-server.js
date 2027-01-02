@@ -3823,8 +3823,8 @@ export class WsServer {
 
   /**
    * Why a principal connection may not continue: 'live' when it may, otherwise
-   * 'revoked', 'expired', 'disabled' (the kill switch) or 'invalid' (no store, an untrusted
-   * store, an unknown grant, an origin that is no longer loopback, or audit logging down).
+   * 'revoked', 'expired', 'disabled' (the kill switch), 'audit_unavailable' (logging down),
+   * or 'invalid' (no store, an untrusted store, an unknown grant or a non-loopback origin).
    * Memory only: no disk read per frame.
    * @param {object} client
    * @returns {'live'|'revoked'|'expired'|'disabled'|'invalid'}

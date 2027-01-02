@@ -22,9 +22,10 @@
  * on graceful shutdown, or on the next flush if a write failed.
  */
 import { createHash } from 'node:crypto'
-import { auditOrRefuse as defaultAuditOrRefuse } from './logger.js'
+import { auditOrRefuse as defaultAuditOrRefuse, createLogger } from './logger.js'
 
 export const AUDIT_COMPONENT = 'agent-audit'
+const log = createLogger(AUDIT_COMPONENT)
 
 /** The effect kinds the contract names (section 10.1): each gets an attempt line first. */
 export const PRINCIPAL_EFFECT_KINDS = Object.freeze([
@@ -37,7 +38,7 @@ export const PRINCIPAL_OUTCOME_RESULTS = Object.freeze(['accepted', 'delivered',
 export const REJECT_COLLAPSE_WINDOW_MS = 60_000
 const MAX_COLLAPSE_KEYS = 256
 const MAX_FLUSH_FAILURES = 5
-const MAX_READ_KEYS = 4096
+const MAX_READ_COUNTERS = 4096
 
 /** @param {string} text @returns {{ sha256: string, length: number }} */
 export function inputDigest(text) {
@@ -61,7 +62,7 @@ function buildFields(kind, ts, principal, descriptor, extra) {
     label: clip(principal?.label ?? d.label, 64),
     action: clip(d.action, 64),
     requestType: clip(d.requestType, 64),
-    sessionId: clip(d.sessionId),
+    sessionId: d.sessionId === null ? null : clip(d.sessionId),
     requestId: clip(d.requestId ?? d.clientMessageId),
     leaseId: clip(d.leaseId),
     gen: Number.isSafeInteger(d.gen) ? d.gen : undefined,
@@ -106,11 +107,17 @@ export function createPrincipalAuditor({ auditOrRefuse = defaultAuditOrRefuse, n
   }
 
   function flushReads() {
+    let lost = 0
     for (const [key, entry] of reads) {
       const { kind, fields } = buildFields('outcome', new Date(now()).toISOString(), entry.principal,
         { action: 'read', sessionId: entry.sessionId }, { result: 'read', count: entry.count })
-      if (write(kind, fields).ok || ++entry.failures >= MAX_FLUSH_FAILURES) reads.delete(key)
+      if (write(kind, fields).ok) reads.delete(key)
+      else if (++entry.failures >= MAX_FLUSH_FAILURES) {
+        lost += entry.count
+        reads.delete(key)
+      }
     }
+    if (lost > 0) log.warn(`Read audit counters dropped: ${lost}`)
     if (reads.size === 0 && readTimer) { clearTimeout(readTimer); readTimer = null }
     armReads()
     return { pending: reads.size }
@@ -180,10 +187,10 @@ export function createPrincipalAuditor({ auditOrRefuse = defaultAuditOrRefuse, n
 
   function readBatch(client, sessionIds) {
     if (closed) return false
-    const ids = [...new Set(sessionIds)]
+    const ids = [...new Set(sessionIds.length ? sessionIds : [null])]
     const keyFor = (id) => `${client.principal.principalId}\u0000${id}`
     // Reserve the complete batch before changing any count.
-    if (reads.size + ids.filter((id) => !reads.has(keyFor(id))).length > MAX_READ_KEYS) return false
+    if (reads.size + ids.filter((id) => !reads.has(keyFor(id))).length > MAX_READ_COUNTERS) return false
     for (const sessionId of ids) {
       const key = keyFor(sessionId)
       let entry = reads.get(key)

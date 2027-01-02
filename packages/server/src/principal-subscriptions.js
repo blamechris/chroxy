@@ -251,7 +251,10 @@ export class PrincipalSubscriptions {
         return
       }
       if (read.gap) this._sendGap(sub, read.gap)
-      for (const entry of read.events) this._emitEvent(sub, entry, true)
+      for (const entry of read.events) {
+        if (sub.state === 'ended') return
+        this._emitEvent(sub, entry, true)
+      }
       const progressed = read.lastSeq > sub.after
       sub.after = read.lastSeq
       if (sub.after >= sub.snapshotHead) break

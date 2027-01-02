@@ -18,6 +18,7 @@ function admission({ allowed = true, principal = false } = {}) {
   server._principalState = () => 'live'
   server._authCtx = { clients: server.clients }
   server._rateLimiter = { check: () => ({ allowed, retryAfterMs: 1000 }) }
+  server._principalRateLimiter = server._rateLimiter
   server._send = (_, frame) => sent.push(frame)
   server._handlerCtx = {
     transport: { send: (_, frame) => sent.push(frame) },

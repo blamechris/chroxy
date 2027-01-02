@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import WebSocket from 'ws'
 import { EventEmitter } from 'node:events'
 import { WsServer } from '../src/ws-server.js'
+import { PairingManager } from '../src/pairing.js'
 import { handleAuthMessage, handleKeyExchange } from '../src/ws-auth.js'
 import { createPrincipalAuditor } from '../src/principal-audit.js'
 import { PrincipalJournal } from '../src/principal-journal.js'
@@ -31,11 +32,11 @@ function boot(opts = {}) {
   cleanup.push(() => server.close())
   server._authCtx.onAuthSuccess = () => {}
   let next = 0
-  function auth(token = made.token) {
+  function auth(token = made.token, over = {}) {
     const frames = []
     const ws = { readyState: 1, send: (s) => frames.push(JSON.parse(s)), close() { this.readyState = 3 } }
     const client = { id: `test-${++next}`, authenticated: false, rateLimitKey: 'local', socketIp: '127.0.0.1', loopbackAtUpgrade: true,
-      _upgradeReq: { socket: { remoteAddress: '127.0.0.1' }, headers: {} }, subscribedSessionIds: new Set(), terminalSessionIds: new Set() }
+      _upgradeReq: { socket: { remoteAddress: '127.0.0.1' }, headers: {} }, subscribedSessionIds: new Set(), terminalSessionIds: new Set(), ...over }
     server._clientManager.addClient(ws, client)
     handleAuthMessage(server._authCtx, ws, { type: 'auth', token })
     return { ws, client, frames }
@@ -80,7 +81,7 @@ it('failed sign-ins have per-token backoff and a bounded address-wide budget', (
   assert.equal(f.auth(a).frames[0]?.reason, 'invalid_token')
   assert.equal(f.auth(a).frames[0]?.reason, 'rate_limited')
   assert.equal(f.auth().client.authenticated, true)
-  for (let i = 0; i < 117; i++) assert.equal(f.auth(`chroxy_principal_other-${i}`).frames[0]?.reason, 'invalid_token')
+  for (let i = 0; i < 118; i++) assert.equal(f.auth(`chroxy_principal_other-${i}`).frames[0]?.reason, 'invalid_token')
   assert.equal(f.auth('chroxy_principal_last').frames[0]?.reason, 'rate_limited')
   const keys = [...f.server._principalAuthFailures.keys()]
   assert.ok(keys.every((key) => /^local\u0000[0-9a-f]{16}$/.test(key)))
@@ -279,3 +280,158 @@ it('an unwritten sign-in count is retained, and an expired window refuses furthe
   assert.equal(lines[1].count, 1)
   assert.equal(auditor.signIn(principal).ok, true)
 })
+
+
+for (const token of [5, { length: 300000000 }, [], null, 'chroxy_principal_' + 'x'.repeat(5000)]) {
+  it(`auth shape is checked before credential lookup (${JSON.stringify(token).slice(0, 40)})`, () => {
+    const pairingManager = new PairingManager()
+    cleanup.push(() => pairingManager.destroy())
+    const f = boot({ pairingManager })
+    let lookups = 0
+    mock.method(pairingManager, 'isSessionTokenValid', () => { lookups++; return false })
+    const validate = f.server._authCtx.isTokenValid
+    f.server._authCtx.isTokenValid = (value) => { lookups++; return validate(value) }
+    mock.method(f.store, 'inspectCredential', () => { lookups++; return null })
+    const c = f.auth(token)
+    assert.equal(lookups, 0)
+    assert.deepEqual(c.frames.map(({ seq: _seq, ...frame }) => frame), [{ type: 'auth_fail', reason: 'invalid_message' }])
+    assert.equal(c.ws.readyState, 3)
+    assert.equal(c.client.principalTokenPresented, undefined)
+  })
+}
+
+it('owner backoff leaves a paired credential expiry unchanged', () => {
+  const pairingManager = new PairingManager()
+  cleanup.push(() => pairingManager.destroy())
+  const f = boot({ pairingManager })
+  const token = 'paired-fixture'
+  const createdAt = Date.now() - 1000
+  pairingManager._sessionTokens.set(token, { createdAt, sessionId: null })
+  f.server._authFailures.set('local', { count: 1, blockedUntil: Date.now() + 10000 })
+  assert.equal(f.auth(token).frames[0]?.reason, 'rate_limited')
+  assert.equal(pairingManager._sessionTokens.get(token).createdAt, createdAt)
+  f.server._authFailures.clear()
+  let validations = 0
+  const validate = f.server._authCtx.isTokenValid
+  f.server._authCtx.isTokenValid = (value) => { validations++; return validate(value) }
+  assert.equal(f.auth(token).client.authenticated, true)
+  assert.equal(validations, 1)
+})
+
+it('200 backed-off attempts with a revoked credential leave room for another credential', () => {
+  const f = boot()
+  f.store.revoke({ principalId: f.made.entry.principalId })
+  assert.equal(f.auth().frames[0]?.reason, 'invalid_token')
+  for (let i = 0; i < 200; i++) assert.equal(f.auth().frames[0]?.reason, 'rate_limited')
+  const second = insertPrincipal(f.store, { principalId: 'pr-2', label: 'second', scope: 'observe' })
+  assert.equal(f.auth(second.token).client.authenticated, true)
+})
+
+it('unavailable logging refuses only otherwise live credentials without failure backoff', () => {
+  const f = boot()
+  f.store.attachBrakes({ killSwitch: Object.assign(new EventEmitter(), { isDisabled: () => false }), auditAvailable: () => false })
+  const inspect = mock.method(f.store, 'inspectCredential')
+  assert.equal(f.store.state(f.made.entry.principalId), 'audit_unavailable')
+  for (let i = 0; i < 2; i++) {
+    const c = f.auth()
+    assert.equal(c.frames[0]?.reason, 'audit_unavailable')
+    assert.equal(c.client.authenticated, false)
+  }
+  assert.equal(f.server._principalAuthFailures.size, 0)
+  assert.ok(inspect.mock.calls.some(({ arguments: args }) => args[1]?.reload === false))
+  f.store.revoke({ principalId: f.made.entry.principalId })
+  assert.equal(f.auth().frames[0]?.reason, 'invalid_token')
+  assert.equal(f.auth('chroxy_principal_unknown').frames[0]?.reason, 'invalid_token')
+})
+
+it('empty snapshots and permissions reads each count once under null', async () => {
+  const f = boot()
+  const c = f.auth()
+  f.server.sessionManager.listSessionIds = () => []
+  for (const type of ['principal_sessions_snapshot', 'principal_pending_permissions']) {
+    await f.server._handleMessage(c.ws, { type, requestId: type })
+    assert.equal(c.frames.at(-1)?.type, `${type}_result`)
+  }
+  f.auditor.flushReads()
+  assert.deepEqual(f.lines.filter((line) => line.action === 'read').map(({ sessionId, count }) => [sessionId, count]), [[null, 2]])
+})
+
+it('replay stops inspecting entries when delivery ends the subscription', async () => {
+  const f = boot()
+  const journal = new PrincipalJournal({ dir: join(f.d.dir, 'replay') })
+  cleanup.push(() => journal.close())
+  for (let i = 0; i < 3; i++) journal.record({ type: 'message', sessionId: 'sess-1', messageType: 'response', content: 'Fixture' })
+  const sent = []
+  const subs = new PrincipalSubscriptions({ journal, send: (_ws, msg) => sent.push(msg), auditRead: () => false })
+  const emitEvent = mock.method(subs, '_emitEvent')
+  const c = f.auth()
+  cleanup.push(() => subs.removeClient(c.client))
+  subs.subscribe({ ws: c.ws, client: c.client, requestId: 'replay', sessions: [{ sessionId: 'sess-1', cursor: { journalId: journal.journalId, seq: 0 } }] })
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(emitEvent.mock.callCount(), 1)
+  assert.equal(sent.filter((msg) => msg.type === 'principal_gap' && msg.ended).length, 1)
+  assert.equal(sent.some((msg) => msg.type === 'principal_live_fence'), false)
+})
+
+it('input status queries reserve a read counter and refuse when counting is unavailable', async () => {
+  const f = boot()
+  const c = f.auth()
+  c.client.clientCapabilities = new Set(['input_status_query_v1'])
+  const msg = { type: 'input_status_query', sessionId: 'sess-1', requests: [{ clientMessageId: 'fixture-id' }] }
+  await f.server._handleMessage(c.ws, msg)
+  f.auditor.flushReads()
+  assert.deepEqual(f.lines.filter((line) => line.action === 'read').map(({ sessionId, count }) => [sessionId, count]), [['sess-1', 1]])
+  mock.method(f.auditor, 'readBatch', () => false)
+  await f.server._handleMessage(c.ws, msg)
+  assert.equal(c.frames.at(-1)?.code, 'audit_unavailable')
+})
+
+it('a malformed allowed message keeps body text out of logs records and replies', async () => {
+  const f = boot()
+  const c = f.auth()
+  const marker = 'fixture-body-marker'
+  const logs = []
+  const listener = (entry) => logs.push(entry)
+  addLogListener(listener)
+  cleanup.push(() => removeLogListener(listener))
+  await f.server._handleMessage(c.ws, { type: 'principal_events_read', requestId: 'bad-body', sessionId: { marker } })
+  assert.equal(c.frames.at(-1)?.code, 'scope_denied')
+  assert.equal(f.lines.at(-1)?.reason, 'invalid_message')
+  assert.equal(JSON.stringify([logs, f.lines, c.frames]).includes(marker), false)
+})
+
+it('exhausted read flush retries report one fixed line with the number lost', () => {
+  const auditor = createPrincipalAuditor({ auditOrRefuse: () => ({ ok: false }) })
+  cleanup.push(() => auditor.close())
+  const logs = []
+  const listener = (entry) => logs.push(entry.message)
+  addLogListener(listener)
+  cleanup.push(() => removeLogListener(listener))
+  const client = { principal: { principalId: 'fixture', label: 'Fixture' } }
+  auditor.read(client, 'one')
+  auditor.read(client, 'one')
+  auditor.read(client, 'two')
+  for (let i = 0; i < 4; i++) assert.equal(auditor.flushReads().pending, 2)
+  assert.equal(logs.length, 0)
+  assert.equal(auditor.flushReads().pending, 0)
+  auditor.flushReads()
+  assert.deepEqual(logs, ['Read audit counters dropped: 3'])
+})
+
+
+for (const state of ['unknown', 'expired', 'revoked', 'disabled', 'wrong_peer']) {
+  it(`logging unavailability preserves invalid_token for ${state}`, () => {
+    const f = boot()
+    f.store.attachBrakes({
+      killSwitch: Object.assign(new EventEmitter(), { isDisabled: () => state === 'disabled' }),
+      auditAvailable: () => false,
+    })
+    if (state === 'revoked') f.store.revoke({ principalId: f.made.entry.principalId })
+    if (state === 'expired') mock.method(f.store, '_now', () => f.made.entry.expiresAt)
+    const c = f.auth(state === 'unknown' ? 'chroxy_principal_unknown' : f.made.token,
+      state === 'wrong_peer' ? { loopbackAtUpgrade: false } : {})
+    assert.equal(c.frames[0]?.reason, 'invalid_token')
+    assert.equal(c.client.authenticated, false)
+    assert.equal(f.server._principalAuthFailures.size, 1)
+  })
+}

@@ -1239,7 +1239,7 @@ export class SchedulerEngine extends EventEmitter {
     const target = task.target || {}
     const sessionId = this._sm.createSession({
       name: task.name || `Scheduled: ${task.id.slice(0, 8)}`,
-      nameOrigin: task.name ? 'explicit' : 'default',
+      nameOrigin: task.name ? 'declared' : 'default',
       ...(target.cwd ? { cwd: target.cwd } : {}),
       ...(target.provider ? { provider: target.provider } : {}),
       ...(target.model ? { model: target.model, modelSource: 'replay' } : {}),

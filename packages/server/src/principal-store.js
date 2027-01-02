@@ -413,9 +413,9 @@ export class PrincipalStore extends EventEmitter {
   }
 
   /**
-   * @returns {'live'|'revoked'|'expired'|'disabled'|'invalid'} why a principal is or is not usable now.
-   * `disabled`: the kill switch covers it. `invalid` also covers "audit logging is not
-   * available": principal access requires a file-backed audit log (contract section 10.1),
+   * @returns {'live'|'revoked'|'expired'|'disabled'|'audit_unavailable'|'invalid'} why a principal is or is not usable now.
+   * `disabled`: the kill switch covers it. `audit_unavailable`: activity logging is not
+   * available. Principal access requires a file-backed audit log (contract section 10.1),
    * so while there is none no principal authenticates or stays connected.
    */
   state(principalId) {
@@ -432,7 +432,7 @@ export class PrincipalStore extends EventEmitter {
       try { disabled = brakes.killSwitch.isDisabled(e.label) !== false } catch { /* fail closed */ }
       try { audit = brakes.auditAvailable() === true } catch { /* fail closed */ }
       if (disabled) return 'disabled'
-      if (!audit) return 'invalid'
+      if (!audit) return 'audit_unavailable'
     }
     return 'live'
   }

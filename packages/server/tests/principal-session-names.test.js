@@ -58,6 +58,12 @@ describe('principal session names', () => {
     assert.equal(frame().sessions[0].name, 'Release work')
   })
 
+  it('declared task and takeover names show to agents', () => {
+    const f = fixture()
+    const id = f.manager.createSession({ cwd: f.d.dir, provider: 'test-principal-names', name: 'Release work', nameOrigin: 'declared' })
+    assert.equal(collectSessionsSnapshot({ sessionIds: [id], sessionManager: f.manager, evaluatorPending: () => false }).sessions[0].name, 'Release work')
+  })
+
   it('a supplied name without provenance stays hidden', () => {
     const f = fixture()
     const id = f.manager.createSession({ cwd: f.d.dir, provider: 'test-principal-names', name: 'Synthetic prompt title' })
@@ -103,6 +109,10 @@ describe('principal session names', () => {
     doc.sessions[0].nameOrigin = 'explicit'
     doc.sessions[0].name = 'Chosen name'
     assert.equal(restore('explicit').name, 'Chosen name')
+    doc.sessions[0].nameOrigin = 'declared'
+    assert.equal(restore('declared').name, 'Chosen name')
+    doc.sessions[0].nameOrigin = 'future'
+    assert.equal(restore('unknown').name, 'Session')
   })
 
   it('journal recording, pages and replay frames use the current neutral or chosen session name', () => {

@@ -306,7 +306,7 @@ describe('the store brakes: state() is the one choke point', () => {
       const { token } = insertPrincipal(store)
       setAudit(false)
       assert.equal(store.validate(token), null)
-      assert.equal(store.state('pr-1'), 'invalid')
+      assert.equal(store.state('pr-1'), 'audit_unavailable')
       assert.equal(store.isLive('pr-1'), false)
       setAudit(true)
       assert.ok(store.validate(token))

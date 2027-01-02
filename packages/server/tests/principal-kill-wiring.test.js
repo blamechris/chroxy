@@ -327,11 +327,11 @@ describe('kill switch and revoke over a real socket', { skip: !posix }, () => {
   })
 
   describe('principal access requires file-backed logging', () => {
-    it('with file logging off (checked at boot): the token is refused with the opaque failure; no grant path exists', async () => {
+    it('with file logging off (checked at boot): the token is refused with audit_unavailable; no grant path exists', async () => {
       const b = await boot({ logging: false })
       assert.equal(getAuditLogPath(), null)
       const c = await open(b.port, { token: b.tokens[0] })
-      assert.deepEqual(await authFail(c), { type: 'auth_fail', reason: 'invalid_token' })
+      assert.deepEqual(await authFail(c), { type: 'auth_fail', reason: 'audit_unavailable' })
       // positive control: the primary token is unaffected
       server._authFailures.clear(); server._principalAuthFailures.clear()
       await authOk(await open(b.port, { token: PRIMARY }))

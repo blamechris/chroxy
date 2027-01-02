@@ -1087,7 +1087,7 @@ describe('#6865 SchedulerEngine', () => {
       clock = 61_000
       await timers.tick()
       assert.equal(sm.created.length, 1)
-      assert.equal(sm.created[0].opts.nameOrigin, 'explicit')
+      assert.equal(sm.created[0].opts.nameOrigin, 'declared')
       assert.equal(sm.created[0].opts.name, 'nightly')
       assert.equal(sm.created[0].opts.model, 'opus-4-6')
       assert.equal(sm.created[0].opts.modelSource, 'replay', 'a persisted model is a replay, never an explicit request')

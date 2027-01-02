@@ -299,7 +299,7 @@ describe('callers that must not consume a number', () => {
 
   it('every internal createSession call site still names its session explicitly', () => {
     const sites = [
-      ['server-cli.js', /createSession\(\{ name: 'Default' \}\)/],
+      ['server-cli.js', /createSession\(\{ name: 'Default', nameOrigin: 'default' \}\)/],
       ['scheduler.js', /createSession\(\{\s*name: task\.name \|\| `Scheduled:/],
       ['orchestration/orchestration-manager.js', /name: `orch:\$\{run\.runId\}:\$\{role\}/],
       ['handlers/checkpoint-handlers.js', /name: `Rewind: \$\{checkpoint\.name\}`/],

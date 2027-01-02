@@ -4,7 +4,7 @@ export const NEUTRAL_SESSION_NAME = 'Session'
 
 /** Session names are current-state metadata. Unknown provenance uses the neutral label. */
 export function principalSessionName(entry) {
-  if (!['explicit', 'project', 'default'].includes(entry?.nameOrigin)) return NEUTRAL_SESSION_NAME
+  if (!['declared', 'explicit', 'project', 'default'].includes(entry?.nameOrigin)) return NEUTRAL_SESSION_NAME
   return typeof entry.name === 'string' ? redactBounded(entry.name, 200) : null
 }
 

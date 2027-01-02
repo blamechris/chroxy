@@ -151,7 +151,7 @@ describe('taking over a Claude conversation shows its earlier turns (#9541)', ()
       await resume(env, name === undefined ? {} : { name })
       const entry = [...env.manager._sessions.values()][0]
       assert.ok(entry)
-      assert.equal(entry.nameOrigin, name === undefined ? 'prompt' : 'explicit')
+      assert.equal(entry.nameOrigin, name === undefined ? 'prompt' : 'declared')
       if (name) assert.equal(entry.name, name)
     })
   }
