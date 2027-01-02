@@ -2423,9 +2423,81 @@ const HANDOFF_ATTEMPTS: u32 = 3;
 const HANDOFF_RETRY_PAUSE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Whether `monitor_startup` is watching an initial start or a restart.
+#[derive(Clone, Copy)]
 enum StartupContext {
     Start,
     Restart,
+}
+
+/// Check ownership and act in one step. UI callers run this on the main thread,
+/// so a window setter cannot wait on a main thread waiting for this same lock.
+fn supervision_effect<T>(manager: &Mutex<ServerManager>, epoch: u64, action: impl FnOnce() -> T) -> Option<T> {
+    let mgr = lock_or_recover(manager);
+    if !mgr.supervises(epoch) { return None; }
+    Some(action())
+}
+
+fn supervision_current(app: &tauri::AppHandle, epoch: u64) -> bool {
+    supervision_effect(&app.state::<Mutex<ServerManager>>(), epoch, || ()).is_some()
+}
+
+/// Recheck at dispatch time as well: an old queued effect must not land after a
+/// user Restart or Stop. No manager lock is held while waiting on UI dispatch.
+fn emit_supervised(app: &tauri::AppHandle, epoch: u64, action: impl FnOnce(&tauri::AppHandle) + Send + 'static) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        supervision_effect(&handle.state::<Mutex<ServerManager>>(), epoch, || action(&handle));
+    });
+}
+
+/// A handoff checks ownership after BOTH proofs, including after the navigation
+/// pause. Unlike an unguarded ready event it cannot navigate for a newer child.
+struct OwnedServerSink<'a> { app: &'a tauri::AppHandle, epoch: u64 }
+impl handoff::Sink for OwnedServerSink<'_> {
+    fn announce(&self, port: u16, token: &str, url: &str) {
+        let payload = window::ServerReadyPayload { port, token: token.into(), url: url.into() };
+        emit_supervised(self.app, self.epoch, move |app| {
+            window::clear_awaiting();
+            let _ = app.emit("server_ready", payload);
+            window::show_window(app);
+            // Keep the native fallback for a loading page whose scripts did not run.
+            if let Some(window) = app.get_webview_window(window::MAIN_LABEL) {
+                let _ = window.eval("try { var s = document.getElementById('status'); if (s) { s.textContent = 'Connected!'; s.className = 'status'; } var sp = document.getElementById('spinner'); if (sp) sp.style.display = 'none'; } catch(e) {}");
+            }
+        });
+    }
+    fn navigate(&self, url: &str) {
+        let script = format!("window.location.href = {}", serde_json::to_string(url).unwrap());
+        emit_supervised(self.app, self.epoch, move |app| {
+            if let Some(window) = app.get_webview_window(window::MAIN_LABEL) {
+                let _ = window.eval(script);
+            }
+        });
+    }
+    fn refuse(&self, port: u16) {
+        emit_supervised(self.app, self.epoch, move |app| window::show_handoff_refusal(app, port));
+    }
+}
+
+fn handoff_owned_server(app: &tauri::AppHandle, port: u16, epoch: u64) -> bool {
+    let sink = OwnedServerSink { app, epoch };
+    let prove = |port| tray_state::prove_daemon(port, std::time::Duration::from_secs(2));
+    for attempt in 0..HANDOFF_ATTEMPTS {
+        if !supervision_current(app, epoch) { return false; }
+        if handoff::begin(&prove, &sink, port) {
+            if !supervision_current(app, epoch) { return false; }
+            std::thread::sleep(std::time::Duration::from_millis(800));
+            if !supervision_current(app, epoch) { return false; }
+            handoff::finish(&prove, &sink, port);
+            return supervision_current(app, epoch);
+        }
+        if !supervision_current(app, epoch) { return false; }
+        if attempt + 1 < HANDOFF_ATTEMPTS {
+            std::thread::sleep(HANDOFF_RETRY_PAUSE);
+        }
+    }
+    emit_supervised(app, epoch, move |app| window::show_handoff_refusal(app, port));
+    false
 }
 
 /// Poll `ServerStatus` every 1s for up to 60 seconds after a start or restart.
@@ -2435,67 +2507,222 @@ enum StartupContext {
 /// A later healthy answer is picked up by the port watcher.
 ///
 /// Returns `true` if the server reached `Running`, `false` otherwise.
-fn monitor_startup(app: &tauri::AppHandle, context: StartupContext) -> bool {
+fn monitor_startup(app: &tauri::AppHandle, context: StartupContext, epoch: u64) -> bool {
     let (error_title, timeout_title, action) = match context {
         StartupContext::Start => ("Server Error", "Server Timeout", "start"),
         StartupContext::Restart => ("Restart Failed", "Restart Timeout", "restart"),
     };
-    let timeout_msg = format!("Server failed to {} within 60 seconds.", action);
-
     for _ in 0..60 {
         std::thread::sleep(std::time::Duration::from_secs(1));
-        let state = app.state::<Mutex<ServerManager>>();
-
-        // Child-exit fast path (issue #5492): if the spawned server process
-        // died before health ever succeeded (e.g. EADDRINUSE because another
-        // chroxy owns the port), fail immediately with a classified cause
-        // instead of spinning — a foreign healthy server on the same port
-        // can answer the health poll and mask the death entirely.
-        if let Some(msg) = lock_or_recover(&state).check_startup_child_exit() {
-            update_menu_state(app, MenuState::Stopped);
-            window::emit_server_error(app, &msg);
-            send_notification(app, error_title, &msg);
-            return false;
-        }
-
-        let status = lock_or_recover(&state).status();
+        let (status, live, port) = {
+            let state = app.state::<Mutex<ServerManager>>();
+            let mut mgr = lock_or_recover(&state);
+            if !mgr.supervises(epoch) { return false; }
+            mgr.check_startup_child_exit();
+            let live = mgr.has_live_child();
+            (mgr.status(), live, mgr.port())
+        };
         match status {
             ServerStatus::Running => {
-                update_menu_state(app, MenuState::Running);
-                let state = app.state::<Mutex<ServerManager>>();
-                let mgr = lock_or_recover(&state);
-                let p = mgr.port();
-                drop(mgr);
-                // The handoff proves the responder is this app's server first. A
-                // refusal is retried a few times and then shown, but the server did
-                // reach Running, so it stays under crash supervision either way.
-                if handoff::with_retries(
-                    HANDOFF_ATTEMPTS,
-                    || window::try_server_ready(app, p),
-                    || std::thread::sleep(HANDOFF_RETRY_PAUSE),
-                ) {
-                    return true;
-                }
-                window::show_handoff_refusal(app, p);
+                emit_supervised(app, epoch, |app| update_menu_state(app, MenuState::Running));
+                handoff_owned_server(app, port, epoch);
                 return true;
             }
-            ServerStatus::Error(ref msg) => {
-                let live = lock_or_recover(&state).has_live_child();
-                update_menu_state(app, restart_failure_menu(&status, live));
-                report_server_failure(app, error_title, msg, live);
+            ServerStatus::Error(msg) => {
+                emit_supervised(app, epoch, move |app| {
+                    update_menu_state(app, if live { MenuState::Unresponsive } else { MenuState::Stopped });
+                    report_server_failure(app, error_title, &msg, live);
+                });
                 return false;
             }
             ServerStatus::Stopped => return false,
             _ => {}
         }
     }
-
-    // Timeout
-    let state = app.state::<Mutex<ServerManager>>();
-    let live = lock_or_recover(&state).has_live_child();
-    update_menu_state(app, if live { MenuState::Unresponsive } else { MenuState::Stopped });
-    report_server_failure(app, timeout_title, &timeout_msg, live);
+    let live = {
+        let state = app.state::<Mutex<ServerManager>>();
+        let mut mgr = lock_or_recover(&state);
+        if !mgr.supervises(epoch) { return false; }
+        mgr.has_live_child()
+    };
+    emit_supervised(app, epoch, move |app| {
+        update_menu_state(app, if live { MenuState::Unresponsive } else { MenuState::Stopped });
+        report_server_failure(app, timeout_title, &format!("Server failed to {action} within 60 seconds."), live);
+    });
     false
+}
+
+/// The lifetime loop has only these I/O seams so tests exercise the actual
+/// restart wiring, with deterministic sleeps and only their own child processes.
+trait OwnedServerMonitor {
+    fn manager(&self) -> &Mutex<ServerManager>;
+    fn startup(&self, context: StartupContext, epoch: u64) -> bool;
+    fn sleep(&self, duration: std::time::Duration);
+    fn service(&self) -> tray_state::ServiceDetection;
+    fn wait_service(&self, service: tray_state::ServiceDetection) -> tray_state::ServiceWait;
+    fn probe(&self, probe: &mut ServerManager) -> Result<server::LaunchSelection, String>;
+    fn restart(&self, mgr: &mut ServerManager, selection: Result<server::LaunchSelection, String>) -> Result<StartOutcome, String>;
+    fn emit(&self, epoch: u64, event: SupervisionEvent);
+}
+
+enum SupervisionEvent {
+    Menu(MenuState),
+    Failure(&'static str, String, bool),
+    Notice(&'static str, String),
+    Adopt(u16),
+    Restarting(u32),
+}
+
+struct AppServerMonitor<'a> {
+    app: &'a tauri::AppHandle,
+    manager: tauri::State<'a, Mutex<ServerManager>>,
+}
+impl OwnedServerMonitor for AppServerMonitor<'_> {
+    fn manager(&self) -> &Mutex<ServerManager> { &self.manager }
+    fn startup(&self, context: StartupContext, epoch: u64) -> bool { monitor_startup(self.app, context, epoch) }
+    fn sleep(&self, duration: std::time::Duration) { std::thread::sleep(duration); }
+    fn service(&self) -> tray_state::ServiceDetection { tray_state::chroxy_service_detection() }
+    fn wait_service(&self, service: tray_state::ServiceDetection) -> tray_state::ServiceWait { wait_for_service(service) }
+    fn probe(&self, probe: &mut ServerManager) -> Result<server::LaunchSelection, String> { probe.select_and_probe_launch() }
+    fn restart(&self, mgr: &mut ServerManager, selection: Result<server::LaunchSelection, String>) -> Result<StartOutcome, String> { mgr.try_auto_restart_checked(selection) }
+    fn emit(&self, epoch: u64, event: SupervisionEvent) {
+        if let SupervisionEvent::Adopt(port) = event {
+            if handoff_owned_server(self.app, port, epoch) {
+                emit_supervised(self.app, epoch, move |app| {
+                    update_menu_state(app, MenuState::Stopped);
+                    update_port_state(app, PortState::Chroxy(port));
+                    let (title, body) = adoption_notice(port, None);
+                    send_notification(app, title, &body);
+                });
+            }
+            return;
+        }
+        emit_supervised(self.app, epoch, move |app| match event {
+            SupervisionEvent::Menu(menu) => update_menu_state(app, menu),
+            SupervisionEvent::Failure(title, message, live) => report_server_failure(app, title, &message, live),
+            SupervisionEvent::Notice(title, message) => send_notification(app, title, &message),
+            SupervisionEvent::Restarting(attempt) => {
+                update_menu_state(app, MenuState::Restarting);
+                window::emit_server_restarting(app, attempt, ServerManager::MAX_RESTART_ATTEMPTS, 0);
+            }
+            SupervisionEvent::Adopt(_) => unreachable!(),
+        });
+    }
+}
+
+fn supervise_owned_server(app: &tauri::AppHandle, context: StartupContext, epoch: u64) {
+    supervise_owned_server_with(&AppServerMonitor { app, manager: app.state() }, context, epoch);
+}
+
+fn supervise_owned_server_with(host: &impl OwnedServerMonitor, context: StartupContext, epoch: u64) {
+    host.startup(context, epoch);
+    loop {
+        host.sleep(std::time::Duration::from_secs(2));
+        let mut mgr = lock_or_recover(host.manager());
+        if !mgr.supervises(epoch) { return; }
+        mgr.take_exited_child();
+        let live = mgr.has_live_child();
+        let status = mgr.status();
+        let decision = mgr.restart_decision();
+        drop(mgr);
+        match (status, decision) {
+            (ServerStatus::Stopped, _) => return,
+            (_, server::RestartDecision::Exhausted(message)) => {
+                host.emit(epoch, SupervisionEvent::Menu(if live { MenuState::Unresponsive } else { MenuState::Stopped }));
+                host.emit(epoch, SupervisionEvent::Failure("Restart Failed", format!("{message}. Use the tray menu to restart manually."), live));
+                if !live { return; }
+            }
+            (ServerStatus::Error(_), server::RestartDecision::Retry { attempt, backoff }) => {
+                let service = host.service();
+                {
+                    let mut mgr = lock_or_recover(host.manager());
+                    if !mgr.supervises(epoch) { return; }
+                    mgr.take_exited_child();
+                    if !(mgr.is_auto_restart_pending() && matches!(mgr.status(), ServerStatus::Error(_))) { continue; }
+                    if service.blocks_spawn() {
+                        mgr.release_for_service();
+                    }
+                }
+                host.emit(epoch, SupervisionEvent::Menu(restart_backoff_menu(live)));
+                host.emit(epoch, SupervisionEvent::Notice(if live { "Server Not Responding" } else { "Server Crashed" }, format!(
+                    "Runtime check in {}s (attempt {}/{}). Restart requires a passing check.", backoff.as_secs(), attempt, ServerManager::MAX_RESTART_ATTEMPTS)));
+                host.sleep(backoff);
+                if !lock_or_recover(host.manager()).supervises(epoch) { return; }
+                // Slow service discovery/probes stay outside the manager lock.
+                let service_wait = host.wait_service(service);
+                let mut mgr = lock_or_recover(host.manager());
+                if !mgr.supervises(epoch) { return; }
+                mgr.take_exited_child();
+                if !(mgr.is_auto_restart_pending() && matches!(mgr.status(), ServerStatus::Error(_))) { continue; }
+                match service_wait {
+                    tray_state::ServiceWait::Adopt(port) => {
+                        mgr.adopt_service_after_crash();
+                        let adopted_epoch = mgr.supervision_epoch();
+                        drop(mgr);
+                        host.emit(adopted_epoch, SupervisionEvent::Adopt(port));
+                        return;
+                    }
+                    tray_state::ServiceWait::Refuse(_, error) => {
+                        drop(mgr);
+                        host.emit(epoch, SupervisionEvent::Menu(MenuState::Stopped));
+                        host.emit(epoch, SupervisionEvent::Failure("Server Unrecoverable", format!("Auto-restart failed: {error} Use tray menu to restart manually."), false));
+                        return;
+                    }
+                    tray_state::ServiceWait::NotInstalled => {}
+                }
+                let Some(permit) = START_RESTART_GATE.try_acquire() else { continue; };
+                let mut probe = mgr.launch_probe();
+                drop(mgr);
+                let selection = host.probe(&mut probe);
+                let mut mgr = lock_or_recover(host.manager());
+                if !mgr.supervises(epoch) { return; }
+                mgr.take_exited_child();
+                if !(mgr.is_auto_restart_pending() && matches!(mgr.status(), ServerStatus::Error(_))) { continue; }
+                mgr.apply_launch_probe(&probe, &selection);
+                // Revalidated under the same lock immediately before spawn.
+                let outcome = host.restart(&mut mgr, selection);
+                let next_epoch = mgr.supervision_epoch();
+                drop(mgr);
+                drop(permit);
+                match outcome {
+                    Ok(StartOutcome::Adopted(port)) => {
+                        host.emit(next_epoch, SupervisionEvent::Adopt(port));
+                        return;
+                    }
+                    Ok(StartOutcome::Spawned) => {
+                        host.emit(epoch, SupervisionEvent::Restarting(attempt));
+                        let recovered = host.startup(StartupContext::Restart, epoch);
+                        let mut mgr = lock_or_recover(host.manager());
+                        if !mgr.supervises(epoch) { return; }
+                        // Exit classification owns the pending flag for dead children.
+                        if !recovered && mgr.has_live_child() { mgr.signal_auto_restart(); }
+                        drop(mgr);
+                        if recovered {
+                            host.emit(epoch, SupervisionEvent::Notice("Server Recovered", "Auto-restart successful".into()));
+                        }
+                    }
+                    Err(error) => {
+                        let mut mgr = lock_or_recover(host.manager());
+                        if !mgr.supervises(epoch) { return; }
+                        let live = mgr.has_live_child();
+                        let menu = restart_failure_menu(&mgr.status(), live);
+                        drop(mgr);
+                        host.emit(epoch, SupervisionEvent::Menu(menu));
+                        host.emit(epoch, SupervisionEvent::Failure("Restart Failed", format!("Auto-restart failed: {error} Use tray menu to restart manually."), live));
+                        if !live { return; }
+                    }
+                }
+            }
+            (ServerStatus::Error(message), _) => {
+                host.emit(epoch, SupervisionEvent::Menu(if live { MenuState::Unresponsive } else { MenuState::Stopped }));
+                if live { continue; }
+                host.emit(epoch, SupervisionEvent::Failure("Server Error", message, false));
+                return;
+            }
+            (ServerStatus::Running, _) => host.emit(epoch, SupervisionEvent::Menu(MenuState::Running)),
+            _ => {}
+        }
+    }
 }
 
 /// #6015 — what to do for the embedded server at a (non-first-run) launch. The
@@ -2797,7 +3024,7 @@ fn handle_start(app: &tauri::AppHandle, origin: StartOrigin) {
     }
 
     let state = app.state::<Mutex<ServerManager>>();
-    let result = {
+    let (result, epoch) = {
         let mut mgr = lock_or_recover(&state);
         // Only use tunnel mode if cloudflared is available, otherwise fall back to none
         let effective_mode = if tunnel_mode != "none" && !ServerManager::check_cloudflared() {
@@ -2808,229 +3035,20 @@ fn handle_start(app: &tauri::AppHandle, origin: StartOrigin) {
         mgr.set_tunnel_mode(effective_mode);
         mgr.set_node_path(node_path.as_deref());
         mgr.set_expose_on_lan(expose_on_lan);
-        mgr.start(origin)
+        let result = mgr.start(origin);
+        (result, mgr.supervision_epoch())
     };
 
     match result {
         // An automatic start found a healthy daemon it did not start (#8388).
         Ok(StartOutcome::Adopted(port)) => adopt_external_daemon(app, port),
         Ok(StartOutcome::Spawned) => {
-            update_menu_state(app, MenuState::Running);
-
-            // Show window immediately (loading page shows spinner)
-            window::show_window(app);
-
-            let app_handle = app.clone();
-            std::thread::spawn(move || {
-                // Phase 1: Wait for initial startup (up to 60s)
-                let reached_running = monitor_startup(&app_handle, StartupContext::Start);
-
-                if !reached_running {
-                    let state = app_handle.state::<Mutex<ServerManager>>();
-                    if !lock_or_recover(&state).has_live_child() { return; }
-                }
-
-                // Phase 2: Monitor for crashes and auto-restart
-                loop {
-                    std::thread::sleep(std::time::Duration::from_secs(2));
-
-                    let state = app_handle.state::<Mutex<ServerManager>>();
-                    let mut mgr = lock_or_recover(&state);
-                    let status = mgr.status();
-                    let decision = mgr.restart_decision();
-                    if let server::RestartDecision::Exhausted(ref message) = decision {
-                        let live = mgr.has_live_child();
-                        drop(mgr);
-                        update_menu_state(&app_handle, if live { MenuState::Unresponsive } else { MenuState::Stopped });
-                        let message = format!("{message}. Use the tray menu to restart manually.");
-                        report_server_failure(&app_handle, "Restart Failed", &message, live);
-                        if live { continue; } else { return; }
-                    }
-                    drop(mgr);
-
-                    match (status, decision) {
-                        (ServerStatus::Stopped, _) => return, // User stopped
-                        (ServerStatus::Error(_), server::RestartDecision::Retry { attempt, backoff }) => {
-                            // Crash detected. #8890: with a chroxy service installed
-                            // (or not ruled out) the app never spawns a replacement
-                            // into its restart gap. Retire the old monitor and drop
-                            // the dead child NOW, at the moment the crash is
-                            // accepted and before any backoff, so nothing stale can
-                            // act on the port while the service takes it. Only if
-                            // the crash is still pending under the lock, so a user
-                            // Start/Restart that already recovered the server is not
-                            // undone. The release also reaps the cloudflared the
-                            // app can prove its own server started (#8893), never
-                            // one on the same port it did not.
-                            let service = tray_state::chroxy_service_detection();
-                            if service.blocks_spawn() {
-                                let state = app_handle.state::<Mutex<ServerManager>>();
-                                let mut mgr = lock_or_recover(&state);
-                                if mgr.is_auto_restart_pending()
-                                    && matches!(mgr.status(), ServerStatus::Error(_))
-                                {
-                                    mgr.release_for_service();
-                                }
-                            }
-
-                            let live = {
-                                let state = app_handle.state::<Mutex<ServerManager>>();
-                                let mut mgr = lock_or_recover(&state);
-                                mgr.has_live_child()
-                            };
-                            update_menu_state(&app_handle, restart_backoff_menu(live));
-                            send_notification(
-                                &app_handle,
-                                if live { "Server Not Responding" } else { "Server Crashed" },
-                                &format!(
-                                    "Runtime check in {}s (attempt {}/{}). Restart requires a passing check.",
-                                    backoff.as_secs(),
-                                    attempt,
-                                    ServerManager::MAX_RESTART_ATTEMPTS
-                                ),
-                            );
-
-                            // Wait backoff delay
-                            std::thread::sleep(backoff);
-
-                            // Wait for the service BEFORE any lock is taken.
-                            match wait_for_service(service) {
-                                tray_state::ServiceWait::NotInstalled => {}
-                                outcome => {
-                                    let still_crashed = {
-                                        let state = app_handle.state::<Mutex<ServerManager>>();
-                                        let mut mgr = lock_or_recover(&state);
-                                        let crashed = mgr.is_auto_restart_pending()
-                                            && matches!(mgr.status(), ServerStatus::Error(_));
-                                        if crashed {
-                                            if let tray_state::ServiceWait::Adopt(_) = outcome {
-                                                mgr.adopt_service_after_crash();
-                                            }
-                                        }
-                                        crashed
-                                    };
-                                    if !still_crashed {
-                                        continue;
-                                    }
-                                    match outcome {
-                                        tray_state::ServiceWait::Adopt(port) => {
-                                            adopt_external_daemon(&app_handle, port);
-                                        }
-                                        tray_state::ServiceWait::Refuse(_, e) => {
-                                            update_menu_state(&app_handle, MenuState::Stopped);
-                                            let msg = format!(
-                                                "Auto-restart failed: {} Use tray menu to restart manually.",
-                                                e
-                                            );
-                                            window::emit_server_error(&app_handle, &msg);
-                                            send_notification(&app_handle, "Server Unrecoverable", &msg);
-                                        }
-                                        tray_state::ServiceWait::NotInstalled => {}
-                                    }
-                                    return;
-                                }
-                            }
-
-                            // Attempt restart
-                            // A user Start/Restart in flight is already doing this
-                            // work, and a second restart would tear down the server
-                            // it just spawned: leave the crash for the next pass.
-                            let Some(permit) = START_RESTART_GATE.try_acquire() else {
-                                continue;
-                            };
-                            let outcome = {
-                                let state = app_handle.state::<Mutex<ServerManager>>();
-                                let mut mgr = lock_or_recover(&state);
-                                // The user's action may have recovered the server
-                                // while this thread slept through the backoff.
-                                if !(mgr.is_auto_restart_pending()
-                                    && matches!(mgr.status(), ServerStatus::Error(_)))
-                                {
-                                    continue;
-                                }
-                                // Explicitly `Launch`: nobody is watching, so it may
-                                // clear an orphan of the app's own server, and
-                                // nothing else. A daemon that took the port after
-                                // the crash is adopted or refused, never replaced
-                                // (#8388).
-                                mgr.try_auto_restart(StartOrigin::Launch)
-                            };
-                            drop(permit);
-                            match outcome {
-                                Ok(StartOutcome::Adopted(port)) => {
-                                    adopt_external_daemon(&app_handle, port);
-                                    return;
-                                }
-                                Ok(StartOutcome::Spawned) => {
-                                    update_menu_state(&app_handle, MenuState::Restarting);
-                                    window::emit_server_restarting(
-                                        &app_handle,
-                                        attempt,
-                                        ServerManager::MAX_RESTART_ATTEMPTS,
-                                        0,
-                                    );
-                                    // Wait for server to reach Running again
-                                    let recovered =
-                                        monitor_startup(&app_handle, StartupContext::Restart);
-                                    if recovered {
-                                        send_notification(
-                                            &app_handle,
-                                            "Server Recovered",
-                                            "Auto-restart successful",
-                                        );
-                                    } else {
-                                        // If recovery failed but we haven't hit max
-                                        // attempts, re-signal pending so the outer loop
-                                        // retries instead of exiting at Error(_).
-                                        let state = app_handle.state::<Mutex<ServerManager>>();
-                                        let mgr = lock_or_recover(&state);
-                                        mgr.signal_auto_restart();
-                                    }
-                                    // Continue loop — will check for more crashes
-                                }
-                                Err(e) => {
-                                    let (live, menu) = {
-                                        let state = app_handle.state::<Mutex<ServerManager>>();
-                                        let mut mgr = lock_or_recover(&state);
-                                        let live = mgr.has_live_child();
-                                        (live, restart_failure_menu(&mgr.status(), live))
-                                    };
-                                    update_menu_state(&app_handle, menu);
-                                    let msg = format!(
-                                        "Auto-restart failed: {} Use tray menu to restart manually.", e
-                                    );
-                                    report_server_failure(&app_handle, "Restart Failed", &msg, live);
-                                    if !live {
-                                        return;
-                                    }
-                                }
-                            }
-                        }
-                        (ServerStatus::Error(ref message), _) => {
-                            let live = {
-                                let state = app_handle.state::<Mutex<ServerManager>>();
-                                let mut mgr = lock_or_recover(&state);
-                                let live = mgr.has_live_child();
-                                if !live {
-                                    mgr.release_for_service();
-                                }
-                                live
-                            };
-                            if live {
-                                update_menu_state(&app_handle, MenuState::Unresponsive);
-                                continue; // Observe recovery without retrying the refused runtime.
-                            }
-                            update_menu_state(&app_handle, MenuState::Stopped);
-                            window::emit_server_error(&app_handle, &format!("The Chroxy server process exited. Previous error: {message}"));
-                            return;
-                        }
-                        (ServerStatus::Running, _) => {
-                            update_menu_state(&app_handle, MenuState::Running);
-                        }
-                        _ => {} // Starting, Restarting — keep monitoring
-                    }
-                }
+            emit_supervised(app, epoch, |app| {
+                update_menu_state(app, MenuState::Running);
+                window::show_window(app);
             });
+            let app_handle = app.clone();
+            std::thread::spawn(move || supervise_owned_server(&app_handle, StartupContext::Start, epoch));
         }
         Err(e) => {
             eprintln!("[tray] Failed to start server: {}", e);
@@ -3204,9 +3222,10 @@ fn restart_own_server(app: &tauri::AppHandle) {
         .try_state::<Mutex<DesktopSettings>>()
         .and_then(|settings| lock_or_recover(&settings).node_path.clone());
     let state = app.state::<Mutex<ServerManager>>();
-    let result = {
+    let (result, epoch) = {
         let mut mgr = lock_or_recover(&state);
-        mgr.with_node_path(node_path.as_deref(), |m| m.restart(StartOrigin::User))
+        let result = mgr.with_node_path(node_path.as_deref(), |m| m.restart(StartOrigin::User));
+        (result, mgr.supervision_epoch())
     };
 
     match result {
@@ -3214,13 +3233,9 @@ fn restart_own_server(app: &tauri::AppHandle) {
         // but the type allows it and showing the daemon is the right reading.
         Ok(StartOutcome::Adopted(port)) => adopt_external_daemon(app, port),
         Ok(StartOutcome::Spawned) => {
-            update_menu_state(app, MenuState::Restarting);
-
-            // Spawn monitoring thread to verify server reaches Running
+            emit_supervised(app, epoch, |app| update_menu_state(app, MenuState::Restarting));
             let app_handle = app.clone();
-            std::thread::spawn(move || {
-                monitor_startup(&app_handle, StartupContext::Restart);
-            });
+            std::thread::spawn(move || supervise_owned_server(&app_handle, StartupContext::Restart, epoch));
         }
         Err(e) => {
             eprintln!("[tray] Failed to restart server: {}", e);
