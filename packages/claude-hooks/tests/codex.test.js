@@ -239,7 +239,7 @@ describe('bin (spawned) with a capturing daemon', () => {
     return new Promise((resolvePromise) => {
       const child = execFile(process.execPath, [BIN_PATH, ...args], {
         env: { ...process.env, CHROXY_INGEST_URL: url, CHROXY_INGEST_SECRET: 'codex-test-secret', ...NO_TMP, ...env },
-        timeout: 60_000,
+        timeout: 30_000,
       }, (error, stdout, stderr) => resolvePromise({ code: error ? error.code ?? error.signal ?? 'unknown' : 0, stdout, stderr }))
       child.stdin.end(stdin)
     })
@@ -302,7 +302,7 @@ describe('bin (spawned) with a capturing daemon', () => {
     for (const cmd of ['install', 'uninstall']) {
       for (const args of [['--codx'], ['--codex', '--bogus'], ['stray']]) {
         const r = await runBin([cmd, ...args], { env })
-        assert.notEqual(r.code, 0, `${cmd} ${args.join(' ')}`)
+        assert.equal(r.code, 1, `${cmd} ${args.join(' ')}`)
         assert.match(r.stderr, /Usage: chroxy-hooks/)
         assert.equal(r.stdout, '')
       }
@@ -334,9 +334,10 @@ describe('bin (spawned) with a capturing daemon', () => {
     const start = received.length
     const events = ['permission_request', 'stop', 'interrupt', 'user_prompt_submit', 'post_tool_use', 'session_start', 'session_end']
     for (const event of events) {
-      await runBin(['emit', event, '--source', 'codex-hooks'], {
+      const { code } = await runBin(['emit', event, '--source', 'codex-hooks'], {
         stdin: JSON.stringify({ session_id: 's', cwd: proj, tool_name: 'shell', turn_id: 't', model: 'm', ...PLANTED }),
       })
+      assert.equal(code, 0, event)
     }
     assert.equal(received.length - start, events.length)
     const bodies = JSON.stringify(received.slice(start))
