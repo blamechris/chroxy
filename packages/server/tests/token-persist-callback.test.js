@@ -1,6 +1,7 @@
 import { describe, it, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync, readFileSync, writeFileSync, statSync, existsSync } from 'node:fs'
+import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { buildTokenPersistCallback, persistTokenToConfigFile } from '../src/server-cli.js'
@@ -256,6 +257,32 @@ describe('token onPersist callback (#7055)', () => {
       assert.deepEqual(s.keychainWrites, ['new-token'])
       assert.equal(config.apiToken, 'new-token')
       assert.equal(config.replacedTokenHashes.length, 1, 'the old token is recorded as replaced')
+    })
+
+    it('a cleanup that changed the file before failing keeps the earlier replaced tokens', () => {
+      const hash = (token) => createHash('sha256').update(token).digest('hex')
+      writeFileSync(configFile, JSON.stringify({ apiToken: 'file-token', replacedTokenHashes: [hash('first-token')] }))
+      const s = spies({ keychainAvailable: true })
+      const results = ['unconfirmed', 'throw', 'ok']
+      const onPersist = buildTokenPersistCallback({
+        configFile, currentToken: 'old-token', ...s.seams,
+        _write: (file, body) => {
+          const result = results.shift()
+          if (result === 'throw') throw new Error('EROFS')
+          writeFileSync(file, body)
+          return { durabilityUnconfirmed: result === 'unconfirmed' ? 'fsync failed' : null }
+        },
+      })
+
+      assert.throws(() => onPersist('new-token', { reason: 'revoke' }), /EROFS/)
+      assert.equal(JSON.parse(readFileSync(configFile)).replacedTokenHashes, undefined)
+      results.unshift('unconfirmed')
+      onPersist('newest-token', { reason: 'revoke' })
+
+      const config = JSON.parse(readFileSync(configFile))
+      assert.equal(config.apiToken, 'newest-token')
+      assert.deepEqual(new Set(config.replacedTokenHashes), new Set(['first-token', 'file-token', 'old-token', 'new-token'].map(hash)))
+      assert.equal(config.replacedTokenHashes[0], hash('first-token'))
     })
 
     it('a failed file cleanup whose fallback write also fails throws', () => {

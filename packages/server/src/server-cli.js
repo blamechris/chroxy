@@ -119,7 +119,7 @@ const SERVER_VERSION = packageJson.version
  * @param {string|undefined} newToken - undefined removes the file token
  * @param {{ durable?: boolean, _write?: Function, replacedTokens?: string[] }} [opts]
  */
-export function persistTokenToConfigFile(configFile, newToken, { durable = false, _write = writeFileRestricted, replacedTokens } = {}) {
+export function persistTokenToConfigFile(configFile, newToken, { durable = false, _write = writeFileRestricted, replacedTokens, earlierHashes = [] } = {}) {
   let raw
   try { raw = readFileSync(configFile, 'utf-8') } catch (err) {
     if (err?.code !== 'ENOENT') throw err
@@ -129,7 +129,7 @@ export function persistTokenToConfigFile(configFile, newToken, { durable = false
   const cfg = JSON.parse(raw)
   const hadToken = typeof cfg.apiToken === 'string' && cfg.apiToken.length > 0
   if (!durable && newToken === undefined && !Object.hasOwn(cfg, 'apiToken') && !Object.hasOwn(cfg, 'replacedTokenHashes')) return false
-  const hashes = normalizeReplacedTokenHashes(cfg.replacedTokenHashes)
+  const hashes = [...earlierHashes, ...normalizeReplacedTokenHashes(cfg.replacedTokenHashes)]
   delete cfg.replacedTokenHashes
   if (newToken !== undefined && replacedTokens !== undefined) {
     for (const token of [cfg.apiToken, ...replacedTokens]) {
@@ -149,6 +149,18 @@ export function persistTokenToConfigFile(configFile, newToken, { durable = false
     )
   }
   return newToken === undefined && hadToken
+}
+
+/** Hashes of the tokens a config file records as replaced, then its own token. */
+function readFileTokenHashes(configFile) {
+  let raw
+  try { raw = readFileSync(configFile, 'utf-8') } catch (err) {
+    if (err?.code === 'ENOENT') return []
+    throw err
+  }
+  const cfg = JSON.parse(raw)
+  const hashes = normalizeReplacedTokenHashes(cfg.replacedTokenHashes)
+  return typeof cfg.apiToken === 'string' && cfg.apiToken ? [...hashes, hashApiToken(cfg.apiToken)] : hashes
 }
 
 /**
@@ -185,6 +197,8 @@ export function buildTokenPersistCallback({
   _write = writeFileRestricted,
 } = {}) {
   const replacedTokens = new Set()
+  // The file's own history, held until a save succeeds: a failed cleanup may already have removed it.
+  let earlierHashes = []
   return (newToken, { reason } = {}) => {
     if (currentToken) replacedTokens.add(currentToken)
     currentToken = newToken
@@ -207,9 +221,10 @@ export function buildTokenPersistCallback({
     const durable = reason === 'revoke'
     const persistToFile = () => {
       persistTokenToConfigFile(configFile, newToken, {
-        durable, _write, replacedTokens: [...replacedTokens],
+        durable, _write, replacedTokens: [...replacedTokens], earlierHashes,
       })
       replacedTokens.clear()
+      earlierHashes = []
     }
     try {
       if (_isKeychainAvailable()) {
@@ -217,9 +232,12 @@ export function buildTokenPersistCallback({
           _setToken(newToken)
           if (_getToken() !== newToken) throw new Error('Keychain save could not be confirmed')
           // The file token and its replacement list are removed together.
+          earlierHashes = [...new Set([...earlierHashes, ...readFileTokenHashes(configFile)])]
           persistTokenToConfigFile(configFile, undefined, { durable, _write })
           replacedTokens.clear()
+          earlierHashes = []
         } catch {
+          logger.warn?.('The keychain save or the config file cleanup did not finish. Saving the new token in the config file.')
           // The file token is read before the keychain, so save the new token
           // there when either the keychain save or the file cleanup fails.
           persistToFile()
