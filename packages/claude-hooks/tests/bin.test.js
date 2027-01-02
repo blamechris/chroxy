@@ -26,9 +26,10 @@ function runBin(args, { env = {}, stdin = null } = {}) {
   return new Promise((resolvePromise) => {
     const child = execFile(process.execPath, [BIN_PATH, ...args], {
       env: { ...process.env, ...env },
-      timeout: 10_000,
+      timeout: 30_000, // a busy CI runner can stall the child for over 10s
     }, (error, stdout, stderr) => {
-      resolvePromise({ code: error?.code ?? 0, stdout, stderr })
+      // A child killed by the timeout has a null exit code; report its signal, not success.
+      resolvePromise({ code: error ? error.code ?? error.signal ?? 'unknown' : 0, stdout, stderr })
     })
     if (stdin !== null) child.stdin.end(stdin)
     else child.stdin.end()
@@ -106,7 +107,7 @@ describe('chroxy-hooks bin', () => {
 
   it('unknown commands exit non-zero with usage on stderr', async () => {
     const { code, stderr } = await runBin(['bogus'])
-    assert.notEqual(code, 0)
+    assert.equal(code, 1)
     assert.match(stderr, /Usage: chroxy-hooks/)
   })
 })
