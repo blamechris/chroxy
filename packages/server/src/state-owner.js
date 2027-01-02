@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process'
 import { mkdirSync } from 'node:fs'
 import { isAbsolute } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { probeArgs, cleanEnv, probeNodeOptions } from './runtime-preflight.js'
+import { keeperArgs, cleanEnv, keeperNodeOptions } from './runtime-preflight.js'
 
 const keeperScript = fileURLToPath(new URL('./state-keeper.js', import.meta.url))
 const EXIT_CODES = { contended: 75, unsupported: 78, error: 74 }
@@ -24,9 +24,9 @@ export async function acquireStateOwner({
   _now = () => performance.now(), _setTimeout = setTimeout, _clearTimeout = clearTimeout,
 } = {}) {
   if (!isAbsolute(dir || '') || !['once', 'wait'].includes(mode)) throw new StateLockRefusal('error', 'Invalid data folder or lock mode')
-  try { mkdirSync(dir, { recursive: true, mode: 0o700 }) } catch (error) { throw new StateLockRefusal('error', error.code || 'Folder creation failed') }
   for (;;) {
     try {
+      try { mkdirSync(dir, { recursive: true, mode: 0o700 }) } catch (error) { throw new StateLockRefusal('error', error.code || 'Folder creation failed') }
       return await startOwner()
     } catch (error) {
       if (mode !== 'wait') throw error
@@ -39,11 +39,11 @@ export async function acquireStateOwner({
     return new Promise((resolve, reject) => {
       let child
       try {
-        child = _spawn(process.execPath, probeArgs(_nodeArgs, keeperScript, dir, [
+        child = _spawn(process.execPath, keeperArgs(_nodeArgs, keeperScript, [
           '--own', '--dir', dir, '--parent', String(process.pid), '--mode', mode, ..._testKeeperArgs,
         ]), {
           serialization: 'advanced', stdio: ['ignore', 'ignore', 'pipe', 'ipc'], cwd: dir,
-          env: cleanEnv(probeNodeOptions(process.env.NODE_OPTIONS)), windowsHide: true,
+          env: cleanEnv(keeperNodeOptions(process.env.NODE_OPTIONS)), windowsHide: true,
         })
       } catch (error) { reject(new StateLockRefusal('error', error.code || 'Keeper spawn failed')); return }
       let held = false
@@ -72,7 +72,17 @@ export async function acquireStateOwner({
       const clearAcquisition = () => { _clearTimeout(acquisitionTimer); acquisitionFinished = true }
       const killAndWait = () => {
         child.kill('SIGKILL')
-        return Promise.race([exit, new Promise(done => { killTimer = _setTimeout(done, 2000) })]).finally(() => _clearTimeout(killTimer))
+        return Promise.race([exit, new Promise(done => { killTimer = _setTimeout(done, 2000) })]).finally(() => {
+          _clearTimeout(killTimer)
+          if (!exited) {
+            const channel = child.channel
+            if (child.connected) child.disconnect()
+            child.unref?.()
+            channel?.unref?.()
+            child.stderr?.unref?.()
+            log.warn('state-keeper: helper was not reaped after SIGKILL')
+          }
+        })
       }
       const failAcquisition = async (kind, detail) => {
         if (acquisitionFinished) return
@@ -104,19 +114,28 @@ export async function acquireStateOwner({
         if (lost || closing || !child.connected) return Promise.resolve({ result: 'failed', error: 'owner-lost', durabilityUnconfirmed: null })
         if (pending.has(key)) return Promise.resolve({ result: 'superseded', durabilityUnconfirmed: null })
         return new Promise(done => {
-          const started = _now()
+          let deadline = _now() + 120000
+          let lastTick = _now()
           const checkDeadline = () => {
-            const remaining = 120000 - (_now() - started)
+            if (!pending.has(key)) return
+            const now = _now()
+            // A sleep-length gap gives the keeper a fresh response period.
+            if (now - lastTick > 120000) deadline = now + 120000
+            lastTick = now
+            const remaining = deadline - now
             if (remaining > 0) {
-              const timer = _setTimeout(checkDeadline, remaining)
+              const timer = _setTimeout(checkDeadline, Math.min(1000, remaining))
               timer?.unref?.()
               pending.get(key).timer = timer
               return
             }
-            child.kill('SIGKILL')
-            lose('acknowledgement-timeout')
+            setImmediate(() => {
+              if (!pending.has(key)) return
+              child.kill('SIGKILL')
+              lose('acknowledgement-timeout')
+            })
           }
-          const timer = _setTimeout(checkDeadline, 120000)
+          const timer = _setTimeout(checkDeadline, 1000)
           timer?.unref?.()
           pending.set(key, { resolve: done, timer })
           refs()

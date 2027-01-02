@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -29,6 +29,7 @@ function fakeClock() {
         timers.delete(next)
         next.fn()
         await flush()
+        await new Promise(setImmediate)
       }
       now = end
       await flush()
@@ -93,7 +94,10 @@ test('acquisition references child and channel, idle unreferences both and stder
 })
 
 test('silent acquisition kills at seven seconds and rejects after at most two more', async t => {
-  const h = harness(t)
+  const warnings = []
+  const h = harness(t, { log: { warn: line => warnings.push(line) } })
+  const channel = h.child.channel
+  h.child.disconnect = () => { h.child.connected = false; delete h.child.channel }
   let error
   const finished = h.acquire.catch(value => { error = value })
   await h.clock.advance(6999)
@@ -110,6 +114,11 @@ test('silent acquisition kills at seven seconds and rejects after at most two mo
   assert.equal(error.exitCode, 74)
   assert.ok(error.detail.includes('7 seconds'))
   assert.equal(h.clock.timers.size, 0)
+  assert.equal(h.child.connected, false)
+  assert.ok(h.child.unrefs > 0, 'unreaped child must not retain the parent')
+  assert.ok(channel.unrefs > 0, 'unreaped IPC must not retain the parent')
+  assert.ok(h.child.stderr.unrefs >= 2, 'unreaped stderr must not retain the parent')
+  assert.deepEqual(warnings, ['state-keeper: helper was not reaped after SIGKILL'])
 })
 
 test('wrong held version and supported value refuse and reap before returning', async t => {
@@ -243,7 +252,7 @@ test('unanswered write becomes owner-lost at monotonic 120 seconds', async t => 
   assert.equal(h.owner.status().lost, true)
 })
 
-test('an early acknowledgement deadline callback rearms the monotonic remainder', async t => {
+test('an early acknowledgement tick rearms within the monotonic remainder', async t => {
   const h = await acquired(t)
   const pending = h.owner.writer({ seq: 1, bytes: 'x' })
   const timer = [...h.clock.timers.values()][0]
@@ -252,7 +261,7 @@ test('an early acknowledgement deadline callback rearms the monotonic remainder'
   timer.fn()
   assert.equal(h.owner.status().lost, false)
   const rearmed = [...h.clock.timers.values()][0]
-  assert.equal(rearmed.at, 120000)
+  assert.equal(rearmed.at, 11000)
   assert.equal(rearmed.unrefs, 1)
   h.child.ack(1)
   await pending
@@ -387,4 +396,83 @@ test('held folder support logs once for unverified or network folders and remain
     assert.equal(owner.status().reason, 'recorded folder class')
     await owner.close()
   }
+})
+
+
+test('a long timer gap grants a fresh acknowledgement period and consumes a waiting ack', async t => {
+  for (const answerWaiting of [false, true]) {
+    const h = await acquired(t)
+    const pending = h.owner.writer({ seq: 1, bytes: 'after sleep' })
+    const timer = [...h.clock.timers.values()][0]
+    h.clock.clearTimeout(timer)
+    h.clock.setNow(300000)
+    timer.fn()
+    if (answerWaiting) h.child.ack(1)
+    await new Promise(setImmediate)
+    assert.equal(h.owner.status().lost, false, 'sleep must not look like a lost keeper')
+    assert.deepEqual(h.child.kills, [])
+    if (answerWaiting) {
+      assert.equal((await pending).result, 'published')
+      assert.equal(h.clock.timers.size, 0)
+    } else {
+      await h.clock.advance(119999)
+      assert.equal(h.owner.status().lost, false)
+      await h.clock.advance(1)
+      assert.equal((await pending).error, 'owner-lost')
+      assert.equal(h.owner.status().lost, true)
+      h.child.emit('exit', 0)
+    }
+    await h.owner.close()
+  }
+})
+
+test('an ack waiting in the deadline turn is read before declaring the keeper lost', async t => {
+  const h = await acquired(t)
+  const pending = h.owner.writer({ seq: 1, bytes: 'x' })
+  const timer = [...h.clock.timers.values()][0]
+  h.clock.clearTimeout(timer)
+  h.clock.setNow(120000)
+  timer.fn()
+  h.child.ack(1)
+  await new Promise(setImmediate)
+  assert.equal((await pending).result, 'published')
+  assert.equal(h.owner.status().lost, false)
+  assert.deepEqual(h.child.kills, [])
+  await h.owner.close()
+})
+
+test('folder creation errors retry in wait mode and once refuses immediately', async t => {
+  for (const mode of ['once', 'wait']) {
+    const base = mkdtempSync(join(tmpdir(), 'state-owner-folder-'))
+    t.after(() => rmSync(base, { recursive: true, force: true }))
+    const blocked = join(base, 'blocked')
+    writeFileSync(blocked, 'not a folder')
+    const h = harness(t, { dir: join(blocked, 'data'), mode })
+    if (mode === 'once') {
+      assert.equal(h.children.length, 0, 'a bad folder must refuse before spawning')
+      await assert.rejects(h.acquire, error => error.kind === 'error')
+      assert.equal(h.children.length, 0)
+      continue
+    }
+    assert.equal(h.waiting[0].kind, 'error')
+    rmSync(blocked)
+    await h.clock.advance(30000)
+    assert.equal(h.children.length, 1)
+    assert.equal(existsSync(join(blocked, 'data')), true)
+    h.children[0].held()
+    await (await h.acquire).close()
+  }
+})
+
+test('a folder deleted between wait retries is recreated', async t => {
+  const h = harness(t, { mode: 'wait' })
+  h.child.emit('message', { op: 'refused', kind: 'error', detail: 'folder removed' })
+  h.child.emit('exit', 1)
+  await flush()
+  rmSync(h.dir, { recursive: true })
+  await h.clock.advance(30000)
+  assert.equal(existsSync(h.dir), true, 'retry must recreate its cwd before spawning')
+  assert.equal(h.children.length, 2)
+  h.children[1].held()
+  await (await h.acquire).close()
 })

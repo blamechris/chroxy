@@ -77,6 +77,7 @@ The state-owner/keeper toolkit is dormant in server startup (Refs #10318). Its
 exclusive lock and writer cover only `session-state.json`, its `.bak` and their
 temporary files. Configuration, credentials, archives, schedules and environment
 files are outside that scope. The runtime probe remains independently runnable.
+A 30 MB state used about 290 MB of keeper memory, held for the server's whole life.
 Older servers ignore the lock; installing this toolkit alone does not prevent
 two ordinary servers from using the same data folder.
 

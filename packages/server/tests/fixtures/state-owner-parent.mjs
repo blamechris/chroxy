@@ -7,7 +7,7 @@ const send = message => { if (process.connected) process.send(message) }
 let owner
 let snapshot
 // Stand in for the server's graceful signal handlers during a final write.
-for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(signal, () => send({ op: 'signal', signal }))
+for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP', ...(process.platform === 'win32' ? [] : ['SIGUSR2', 'SIGQUIT'])]) process.on(signal, () => send({ op: 'signal', signal }))
 process.on('message', async message => {
   try {
     if (message.op === 'write' || message.op === 'sendSnapshot') {
@@ -23,7 +23,7 @@ process.on('message', async message => {
       process.kill(-process.pid, message.signal)
     } else if (message.op === 'children') {
       const code = `process.on('SIGHUP',()=>{});const fs=require('node:fs');const stop=${JSON.stringify(message.stop)};const timer=setInterval(()=>{if(fs.existsSync(stop)){clearInterval(timer);process.exit(0)}},20);setTimeout(()=>process.exit(0),15000).unref();console.log('state-owner-child-ready')`
-      const provider = spawn(process.execPath, ['-e', code], { stdio: 'ignore', cwd: dir, windowsHide: true })
+      const provider = spawn(process.execPath, ['-e', code], { stdio: 'ignore', cwd: dir, windowsHide: true, detached: process.platform === 'win32' })
       provider.unref()
       let terminal
       let ptyError
@@ -50,7 +50,18 @@ try {
   owner = await acquireStateOwner({
     dir, mode: options.mode || 'once', _nodeArgs: [], _testKeeperArgs: options.keeperArgs || [],
     _spawn: (...args) => {
+      if (options.inject) {
+        // A Windows job would kill the helper before its IPC drain can run.
+        if (options.inject.route && process.platform === 'win32') args[2].detached = true
+        args[1].unshift('--import', new URL('./state-keeper-inject.mjs', import.meta.url).href)
+        args[2].env.CHROXY_KEEPER_TEST = JSON.stringify(options.inject)
+      }
       const child = spawn(...args)
+      const sendRequest = child.send.bind(child)
+      child.send = (message, callback) => sendRequest(message, error => {
+        if (message.op === 'write') send({ op: 'sent', seq: message.seq })
+        callback?.(error)
+      })
       send({ op: 'keeper', keeperPid: child.pid })
       return child
     },

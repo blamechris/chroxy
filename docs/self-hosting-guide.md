@@ -40,6 +40,8 @@ When explicitly acquired by a caller, the keeper holds the folder's SQLite lock
 and writes only `session-state.json`, `session-state.json.bak` and their temporary
 files. Other data, including configuration, credentials, archives, schedules and
 environments, is outside that guarantee. Older servers ignore the lock entirely.
+With a 30 MB state file, the keeper used about 290 MB of memory and remains alive
+for the server's whole life.
 
 Keep the data folder on a local filesystem. A network drive cannot be counted as
 protected: run only one server on it. The toolkit classifies known network drives

@@ -10,17 +10,25 @@ export function keeperScriptFor(chroxyBin) {
   return join(dirname(realpathSync(chroxyBin)), 'state-keeper.js')
 }
 
-// Keep runtime configuration, but never run inherited code in a probe or keeper.
-export function probeNodeArgs(args, words = args) {
+// The keeper must run without inherited code or process-control switches.
+export function keeperNodeArgs(args, words = args) {
   const kept = []
   for (let i = 0; i < args.length; i++) {
     const word = words[i].replaceAll('_', '-')
     if (/^--(?:require|import|loader|experimental-loader|eval|print|input-type)(?:=|$)/.test(word) || /^-[rep]/.test(word)) {
-      if (/^(?:--require|--import|--loader|--experimental-loader|--eval|--print|--input-type|-[rep])$/.test(word)) i++
+      if (/^(?:--require|--import|--loader|--experimental-loader|--eval|--print|--input-type|-[rep]|-pe)$/.test(word)) i++
       continue
     }
-    if (/^--(?:inspect(?:-brk|-wait|-port)?|debug(?:-brk|-port)?)(?:=|$)/.test(word)) {
-      if (/^--(?:inspect|debug)-port$/.test(word) && words[i + 1] && !words[i + 1].startsWith('-')) i++
+    if (/^--(?:inspect|debug)(?:-|=|$)/.test(word)) {
+      if (/^--(?:inspect-port|inspect-publish-uid|debug-port)$/.test(word) && words[i + 1] && !words[i + 1].startsWith('-')) i++
+      continue
+    }
+    if (/^--(?:watch|test)(?:-|=|$)/.test(word)) {
+      if (/^--(?:watch-path|watch-kill-signal|test-(?:concurrency|timeout|name-pattern|skip-pattern|reporter|reporter-destination|shard|isolation|coverage-(?:branches|functions|lines|include|exclude)))$/.test(word) && words[i + 1] && !words[i + 1].startsWith('-')) i++
+      continue
+    }
+    if (/^--env-file(?:-if-exists)?(?:=|$)/.test(word)) {
+      if (!word.includes('=')) i++
       continue
     }
     kept.push(args[i])
@@ -28,10 +36,10 @@ export function probeNodeArgs(args, words = args) {
   return kept
 }
 
-export function probeNodeOptions(options) {
+export function keeperNodeOptions(options) {
   // Preserve each original token's quoting and escapes for Node's parser.
   const tokens = options?.match(/(?:[^\s"\\]|\\.|"(?:[^"\\]|\\.)*")+/g)
-  return tokens ? probeNodeArgs(tokens, tokens.map(token => token.replace(/\\(.)|"/g, (_, escaped) => escaped || ''))).join(' ') : undefined
+  return tokens ? keeperNodeArgs(tokens, tokens.map(token => token.replace(/\\(.)|"/g, (_, escaped) => escaped || ''))).join(' ') : undefined
 }
 
 export function cleanEnv(nodeOptions) {
@@ -39,9 +47,24 @@ export function cleanEnv(nodeOptions) {
   for (const key of ['HOME', 'PATH', 'TMPDIR', 'TEMP', 'TMP', 'LD_LIBRARY_PATH', 'DYLD_LIBRARY_PATH', 'DYLD_FALLBACK_LIBRARY_PATH', 'SystemRoot', 'SYSTEMROOT', 'windir', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA']) {
     if (process.env[key]) env[key] = process.env[key]
   }
-  const cleaned = probeNodeOptions(nodeOptions)
-  if (cleaned) env.NODE_OPTIONS = cleaned
+  if (nodeOptions) env.NODE_OPTIONS = nodeOptions
   return env
+}
+
+// The preflight retains the replacement's preloads. Inspectors would pause or
+// compete with the running process, so only those switches are omitted.
+export function probeNodeArgs(args) {
+  const words = args.map(arg => arg.replace(/^"(.*)"$/, '$1'))
+  return args.filter((arg, i) => !/^--(?:inspect(?:-brk|-wait|-port)?|debug(?:-brk|-port)?)(?:=|$)/.test(words[i]) && !(i > 0 && /^--(?:inspect|debug)-port$/.test(words[i - 1]) && !arg.startsWith('-')))
+}
+
+export function probeNodeOptions(options) {
+  const tokens = options?.match(/(?:[^\s"\\]|\\.|"(?:[^"\\]|\\.)*")+/g)
+  return tokens ? probeNodeArgs(tokens).join(' ') : undefined
+}
+
+export function keeperArgs(nodeArgs, keeper, modeArgs) {
+  return ['--disable-warning=ExperimentalWarning', ...keeperNodeArgs(nodeArgs), keeper, ...modeArgs]
 }
 
 export function probeArgs(nodeArgs, keeper, dir, modeArgs = ['--probe', '--dir', dir]) {

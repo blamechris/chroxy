@@ -114,12 +114,13 @@ async function own(args) {
     process.exitCode = code
     if (process.connected) process.disconnect()
   }
-  process.on('disconnect', () => {
+  const drainAndStop = () => {
     disconnected = true
-    // message callbacks already queued before disconnect run before this turn.
+    // Let the IPC pipe deliver requests already received before releasing the lock.
     setImmediate(() => stop())
-  })
-  for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGBREAK']) {
+  }
+  process.on('disconnect', drainAndStop)
+  for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGBREAK', ...(process.platform === 'win32' ? [] : ['SIGUSR2', 'SIGQUIT'])]) {
     try { process.on(signal, () => {}) } catch {}
   }
   process.stderr.on('error', () => {})
@@ -128,7 +129,7 @@ async function own(args) {
     try { process.kill(parent, 0); return true } catch (error) { return error.code !== 'ESRCH' }
   }
   if (disconnected || !parentAlive()) return stop()
-  parentTimer = setInterval(() => { if (!parentAlive()) stop() }, 1000)
+  parentTimer = setInterval(() => { if (!parentAlive()) drainAndStop() }, 1000)
   const lose = () => {
     if (!lost) { lost = true; send({ op: 'lost', reason: 'lock-file-changed' }) }
     stop()
@@ -159,7 +160,9 @@ async function own(args) {
       const match = /^session-state\.json\.tmp-(\d+)(?:-async)?$/.exec(name)
       if (!match || isAlive(Number(match[1]))) continue
       check()
-      fs.unlinkSync(join(dir, name))
+      try { fs.unlinkSync(join(dir, name)) } catch (error) {
+        if (error.code !== 'ENOENT') console.warn(`state-keeper: stale temp removal failed (${error.code || 'UNKNOWN'})`)
+      }
     }
   }
   const classifyError = (error) => {
@@ -167,7 +170,6 @@ async function own(args) {
     if ([15, 3850].includes(error.errcode) || error.code === 'ERR_UNKNOWN_BUILTIN_MODULE') return 'unsupported'
     return 'error'
   }
-  const started = performance.now()
   let waitingSent = false
   const acquire = async () => {
     if (stopping || disconnected) return stop()
@@ -202,7 +204,7 @@ async function own(args) {
       const after = fs.lstatSync(lockPath, { bigint: true })
       if (!after.isFile() || !sameFile(before, after)) throw new Error('Lock file changed during acquisition')
       identity = after
-      const support = await classifyFolder(dir)
+      const support = await classifyFolder(dir, { timeoutMs: Math.max(1, 5000 - performance.now()) })
       if (stopping || disconnected || !parentAlive()) return stop()
       sweep()
       const stampAcl = (path) => stampWindowsAclStrict(path, { env: process.env, log: console })
@@ -226,8 +228,8 @@ async function own(args) {
       delete globalThis[lockKey]
       if (stopping) return
       const kind = classifyError(error)
-      if (kind === 'contended' && (mode === 'wait' || performance.now() - started < 5000)) {
-        if (mode === 'wait' && !waitingSent && performance.now() - started >= 5000) {
+      if (kind === 'contended' && (mode === 'wait' || performance.now() < 5000)) {
+        if (mode === 'wait' && !waitingSent && performance.now() >= 5000) {
           waitingSent = true
           send({ op: 'waiting', kind, detail: 'Data folder is in use' })
         }
@@ -260,9 +262,9 @@ async function own(args) {
         barredMain = false
         send({ op: 'ack', id: request.id, result: 'published', durabilityUnconfirmed: null })
       }
-    } catch {
+    } catch (error) {
       // Filesystem errors can contain payload fragments; never send them over IPC.
-      if (!lost) send({ op: 'ack', ...(request.op === 'write' ? { seq: request.seq } : { id: request.id }), result: 'failed', durabilityUnconfirmed: null, error: 'state-operation-failed' })
+      if (!lost) send({ op: 'ack', ...(request.op === 'write' ? { seq: request.seq } : { id: request.id }), result: 'failed', durabilityUnconfirmed: null, error: /^[A-Z][A-Z0-9_]*$/.test(error.code) ? error.code : 'state-operation-failed' })
     }
   })
   await acquire()

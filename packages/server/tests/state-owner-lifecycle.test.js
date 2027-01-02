@@ -72,7 +72,13 @@ const cleanupParent = (t, parent) => cleanup(t, async () => {
   for (let i = 0; i < args.length; i += 2) {
     if (args[i].startsWith('--test-pause-')) writeFileSync(args[i + 1], '')
   }
-  for (const pid of parent.keeperPids) await until(() => !alive(pid), 'fixture keeper cleanup exit')
+  for (const pid of parent.keeperPids) {
+    try { await until(() => !alive(pid), 'fixture keeper cleanup exit') } catch (error) {
+      if (alive(pid)) process.kill(pid, 'SIGKILL')
+      await until(() => !alive(pid), 'fixture keeper forced cleanup exit')
+      throw error
+    }
+  }
 })
 const stopParent = async parent => {
   parent.send({ op: 'close' })
@@ -175,6 +181,30 @@ describe('state owner real-process lifecycle', () => {
     await until(() => !alive(keeperPid), 'old keeper exit')
   })
 
+  for (const route of ['both', 'timer', 'disconnect']) {
+    it(`queued writes drain after parent death through ${route}`, { timeout: 14000 }, async t => {
+      const dir = folder(t)
+      const gate = join(dir, 'queued-parent-death')
+      const parent = launch(dir, { keeperArgs: ['--test-pause-before-publish', gate], inject: { route } })
+      cleanupParent(t, parent)
+      const { keeperPid } = await parent.wait('held')
+      parent.send({ op: 'write', seq: 1, text: 'first' })
+      await until(() => existsSync(gate + '.ready'), 'first write busy')
+      assert.equal((await parent.wait('sent')).seq, 1)
+      parent.send({ op: 'write', seq: 2, text: 'queued second write' })
+      assert.equal((await parent.wait('sent')).seq, 2, 'second request must reach the keeper pipe')
+      parent.child.kill('SIGKILL')
+      await until(() => parent.exited(), 'queued write server death')
+      const busy = performance.now()
+      await until(() => performance.now() - busy >= 1500, 'keeper busy beyond parent timer')
+      writeFileSync(gate, '')
+      await until(() => !alive(keeperPid), `${route} parent loss releases keeper`)
+      assert.equal(readFileSync(main(dir), 'utf8'), 'queued second write', 'fully received second request must be published')
+      const next = await acquire(dir)
+      await next.close()
+    })
+  }
+
   it('provider and real terminal children cannot retain the keeper lock after server death', { timeout: 20000 }, async t => {
     const dir = folder(t)
     const stop = join(dir, 'stop-children')
@@ -214,7 +244,7 @@ describe('state owner real-process lifecycle', () => {
     await publish(next, 'takeover')
   })
 
-  for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
+  for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP', 'SIGUSR2', 'SIGQUIT']) {
     it(`a process-group ${signal} does not interrupt the keeper's final write`, { skip: process.platform === 'win32', timeout: 10000 }, async t => {
       const dir = folder(t)
       const gate = join(dir, 'signal-gate')
