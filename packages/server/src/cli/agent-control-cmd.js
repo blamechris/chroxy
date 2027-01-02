@@ -52,14 +52,17 @@ export function registerAgentControlCommand(program) {
     .option('--allow-insecure-ws', 'Accept a ws:// --url (or CHROXY_AGENT_CONTROL_URL) to a non-loopback host, sending the bearer token in cleartext before any key exchange — anyone on the network path can read it and --pin-identity cannot protect it. Argv only: there is no environment-variable equivalent. Prints a startup WARNING. Prefer wss://.')
     .option('--pin-identity <key>', "Pin the daemon's Ed25519 identity public key (base64) — or set CHROXY_AGENT_CONTROL_PIN")
     .option('--allow-command-approvals', "Let the connected planner approve command-style tool calls (Bash, PowerShell, Monitor, codex shell) via chroxy_respond_permission — off by default because the protected-path floor cannot see through an arbitrary command string (e.g. `cat .env` looks like an ordinary, unfloored Bash call). Still subject to the floored/ownership gates. Logs a startup warning when enabled.")
+    .option('--principal', 'Use a read-only Watch sign-in from --token-file or CHROXY_AGENT_TOKEN_FILE, on this machine only')
+    .option('--token-file <path>', 'Owner-only Watch sign-in file (requires --principal)')
+    .option('--port <port>', 'Local daemon port if address metadata is unavailable (requires --principal)')
     .action(async (options) => {
       if (!options.stdio) {
         process.stderr.write('chroxy agent-control requires --stdio (the only supported mode).\n')
-        process.stderr.write('Usage: chroxy agent-control --stdio [--read-only] [--url <url>] [--pin-identity <key>] [--allow-command-approvals] [--allow-insecure-ws]\n')
+        process.stderr.write('Usage: chroxy agent-control --stdio [--principal] [--read-only] [--url <url>] [--pin-identity <key>] [--allow-command-approvals] [--allow-insecure-ws]\n')
         process.exitCode = 1
         return
       }
       const { main } = await import('../agent-control/mcp-server.js')
-      await main({ readOnly: options.readOnly, url: options.url, identityPublicKey: options.pinIdentity, allowCommandApprovals: options.allowCommandApprovals, allowInsecureWs: options.allowInsecureWs })
+      await main({ principal: options.principal, tokenFile: options.tokenFile, port: options.port, readOnly: options.readOnly, url: options.url, identityPublicKey: options.pinIdentity, allowCommandApprovals: options.allowCommandApprovals, allowInsecureWs: options.allowInsecureWs })
     })
 }

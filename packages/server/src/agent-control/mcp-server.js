@@ -33,6 +33,9 @@ import { ListToolsRequestSchema, CallToolRequestSchema } from '@modelcontextprot
 import { isEntryPoint } from '../utils/is-entry-point.js'
 import { getErrorMessage } from '../utils/error-message.js'
 import { AgentControlClient, redactPublicText, CLIENT_MESSAGE_ID_PATTERN, RESERVED_CLIENT_MESSAGE_IDS } from './client.js'
+import { resolvePrincipalConnectionTarget, principalTargetMessage } from './principal-connection.js'
+import { principalFailureMessage } from '../cli/principal-messages.js'
+import { PrincipalObserver, publicPage, MAX_WAIT_EVENTS_MS, WAIT_READ_GRACE_MS, MAX_PAGE_LIMIT, MAX_SESSION_IDS, MAX_CURSOR_CHARS } from './principal-observer.js'
 import { stalenessWarning } from './build-info.js'
 import { resolveConnectionTarget, validateExplicitUrl } from './local-connection.js'
 
@@ -68,6 +71,31 @@ function errorResult(message, extra = {}) {
     content: [{ type: 'text', text: JSON.stringify({ error: message, ...extra }, null, 2) }],
     structuredContent: { error: message, ...extra },
     isError: true,
+  }
+}
+
+/** Bound the whole Watch wait call, including a lazy connection or reconnect. */
+async function withPrincipalWaitBudget(args, parentSignal, run) {
+  const startedAt = Date.now()
+  const controller = new AbortController()
+  let timedOut = false
+  const failure = () => Object.assign(new Error(timedOut ? 'chroxy_wait_events reached its total time limit.' : 'Request cancelled.'), { code: timedOut ? 'TIMEOUT' : 'CANCELLED' })
+  const timer = setTimeout(() => { timedOut = true; controller.abort() }, (args.timeoutMs ?? 30_000) + WAIT_READ_GRACE_MS)
+  const relay = () => controller.abort()
+  let onAbort
+  const aborted = new Promise((resolve, reject) => {
+    onAbort = () => reject(failure())
+    controller.signal.addEventListener('abort', onAbort, { once: true })
+  })
+  parentSignal?.addEventListener('abort', relay, { once: true })
+  if (parentSignal?.aborted) relay()
+  try {
+    const work = run({ signal: controller.signal, startedAt })
+    return await Promise.race([work, aborted])
+  } finally {
+    clearTimeout(timer)
+    parentSignal?.removeEventListener('abort', relay)
+    controller.signal.removeEventListener('abort', onAbort)
   }
 }
 
@@ -202,11 +230,68 @@ const TOOLS = {
   },
 }
 
+// #9121 (S6 of #9112): the tool set of `--principal` mode. Each handler receives a
+// PrincipalObserver, never a raw client, and each is a daemon-side `principal_*` read:
+// the daemon decides scope, redaction, bounds, cursors and gaps. There is no mutation
+// tool in this table at all; mutation names are ALSO refused at CallTool
+// (see `createAgentControlMcpServer`) so an un-advertised call cannot reach anything.
+const PrincipalSessionIds = z.array(SessionId.max(128)).min(1).max(MAX_SESSION_IDS)
+const PrincipalCursor = z.string().min(1).max(MAX_CURSOR_CHARS)
+const PRINCIPAL_TOOLS = {
+  chroxy_daemon_info: TOOLS.chroxy_daemon_info,
+
+  chroxy_list_sessions: {
+    description: "List the sessions this agent principal is granted (read-only observer mode). Each row is the daemon's bounded snapshot: `status` { isBusy, busyReason, starting } is OBSERVED; `declaredStatus` is what the session's agent said about itself (a claim, never merged with status); `blockers` lists what held the session at `generatedAt` (queued prompts, a pending permission or question, active agents, background shells, …): an observed snapshot, so an empty list means no blocker was seen at that instant, not a guarantee that nothing will act later; `model` { requested, observed }. Sessions outside the grant are not listed. No cwd, history or cost.",
+    argsSchema: z.object({
+      sessionIds: PrincipalSessionIds.optional().describe('Restrict to these granted session ids. Naming any session that is not granted (or does not exist) refuses the whole call with scope_denied.'),
+    }).strict(),
+    async handler(observer, args) {
+      return textResult(await observer.sessionsSnapshot(args.sessionIds))
+    },
+  },
+
+  chroxy_get_events: {
+    description: "Read one page of a granted session's daemon-side event journal (normalized assistant text, tool start/result, permission requests and resolutions, status changes — never raw terminal bytes or thinking text, and never tool inputs). Pass the `cursor` from the previous result to read only newer events; omit it to start from the oldest retained event. `gap` means events between your cursor and this page could not be served (evicted, journal reset, daemon restart loss, unknown cursor) — not that anything failed. `more: true` means more retained events follow; read again with the new cursor. An empty page means nothing NEW, never 'the agent finished'.",
+    argsSchema: z.object({
+      sessionId: SessionId.max(128),
+      cursor: PrincipalCursor.optional().describe('Opaque cursor from a previous chroxy_get_events / chroxy_wait_events result for this session.'),
+      limit: z.number().int().min(1).max(MAX_PAGE_LIMIT).optional().describe(`Max events (default 50, max ${MAX_PAGE_LIMIT}).`),
+    }).strict(),
+    async handler(observer, args) {
+      return textResult(publicPage(await observer.readEvents(args.sessionId, { cursor: args.cursor, limit: args.limit })))
+    },
+  },
+
+  chroxy_pending_permissions: {
+    description: "Snapshot of the permission requests currently waiting for an answer in the granted sessions: tool name, whether the protected-path floor forces it to a human (`floored`), `explicitConsent`, `nonDelegable`, origin and deadline, and a short redacted description only for unfloored requests. Never the tool input. READ ONLY: this mode cannot answer, extend or reroute a request; the person at the session answers it.",
+    argsSchema: z.object({
+      sessionIds: PrincipalSessionIds.optional().describe('Restrict to these granted session ids (all-or-nothing scope check).'),
+    }).strict(),
+    async handler(observer, args) {
+      return textResult(await observer.pendingPermissions(args.sessionIds))
+    },
+  },
+
+  chroxy_wait_events: {
+    description: `Block until any of the given granted sessions has journal events past its cursor, a gap, or the timeout (max ${MAX_WAIT_EVENTS_MS} ms) — use this instead of polling. Permission requests are journal events, so a session that starts waiting on a permission prompt wakes the call. Returns { events, cursors, gaps, more, timedOut }: \`cursors\` is an array in exactly the shape of the \`cursors\` argument, so pass it back unchanged to continue where this call stopped. \`timedOut: true\` with no events means nothing new arrived, never that the work is done. A gap with \`ended: true\` means the daemon ended that session's subscription (removed, no longer granted, overflow); it is not read again in that call. Omit sessionIds to watch the first ${MAX_SESSION_IDS} granted sessions (\`sessionsTruncated\` says when there were more). One wait at a time per connection. The whole call returns within timeoutMs plus about 5 s for the final reads.`,
+    argsSchema: z.object({
+      sessionIds: PrincipalSessionIds.optional().describe('Granted session ids to watch. Any id that is not granted refuses the call with scope_denied.'),
+      cursors: z.array(PrincipalCursor).max(MAX_SESSION_IDS).optional().describe('Cursors from a previous result, at most one per session; a session without one starts from its oldest retained event.'),
+      timeoutMs: z.number().int().min(0).max(MAX_WAIT_EVENTS_MS).optional().describe(`How long to wait for something new (default 30000, max ${MAX_WAIT_EVENTS_MS}). 0 reads once without waiting.`),
+      limit: z.number().int().min(1).max(MAX_PAGE_LIMIT).optional().describe(`Max events returned across all sessions (default 50, max ${MAX_PAGE_LIMIT}).`),
+    }).strict(),
+    async handler(observer, args, extra) {
+      return textResult(await observer.waitEvents(args, { signal: extra?.signal, startedAt: extra?.startedAt }))
+    },
+  },
+}
+
 // Freeze each tool's derived MCP `definition` (name/description/inputSchema)
 // once, at module load — the JSON Schema is pure derivation from argsSchema
 // and never changes at runtime, so deriving it per `tools/list` call would
 // just be repeated work for the same answer.
-for (const [name, tool] of Object.entries(TOOLS)) {
+for (const [name, tool] of [...Object.entries(TOOLS), ...Object.entries(PRINCIPAL_TOOLS)]) {
+  if (tool.definition) continue
   tool.definition = {
     name,
     description: tool.description,
@@ -277,16 +362,38 @@ class ClientManager {
     return this._connecting
   }
 
+  /**
+   * #9121: the PrincipalObserver over the current principal-mode client — one per
+   * connection, so its one-wait-at-a-time guard is per connection and a reconnect
+   * starts clean. Refuses outright on a manager that is not in principal mode.
+   */
+  async getObserver() {
+    if (this._clientOpts.principal !== true) throw new Error('getObserver() requires principal mode')
+    const client = await this.get()
+    if (!this._observer || this._observerClient !== client) {
+      this._observer = new PrincipalObserver(client)
+      this._observerClient = client
+    }
+    return this._observer
+  }
+
   async _connect() {
-    const target = resolveConnectionTarget(this._connectionOpts)
+    const principal = this._clientOpts.principal === true
+    // #9121: principal mode resolves through its own resolver, which reads ONLY the
+    // principal token file and reads only address metadata from connection.json, never
+    // CHROXY_AGENT_CONTROL_TOKEN; there is no fallback to the primary resolver.
+    const target = principal
+      ? resolvePrincipalConnectionTarget(this._connectionOpts)
+      : resolveConnectionTarget(this._connectionOpts)
     if (!target.ok) {
-      throw Object.assign(new Error(describeConnectionFailure(target.reason)), { code: target.reason })
+      throw Object.assign(new Error(principal ? principalTargetMessage(target) : describeConnectionFailure(target.reason)), { code: target.reason })
     }
     this._lastToken = target.token
     const client = new AgentControlClient({
       url: target.url,
       token: target.token,
-      readOnly: this._clientOpts.readOnly === true,
+      principal,
+      readOnly: this._clientOpts.readOnly === true || principal,
       identityPublicKey: this._clientOpts.identityPublicKey,
       allowCommandApprovals: this._clientOpts.allowCommandApprovals === true,
       // TEST SEAM ONLY: `undefined` in production (the client then uses the
@@ -302,10 +409,17 @@ class ClientManager {
     this._connectingClient = client
     try {
       await client.connect()
+      if (principal) {
+        const reply = await client.request('principal_sessions_snapshot', {}, { replyType: 'principal_sessions_snapshot_result', refusalTypes: ['error', 'session_error'] })
+        if (reply.principal?.scope !== 'observe' || !Array.isArray(reply.sessions)) {
+          throw Object.assign(new Error('The server did not confirm a Watch sign-in. Agent limits could not be verified.'), { code: 'INVALID_PRINCIPAL_REPLY' })
+        }
+      }
     } catch (err) {
       // A FAILED connect must not linger as `this._client` — the next
       // `get()` needs to try again, not return a dead/half-open client.
       try { await client.close() } catch { /* already tearing down */ }
+      if (principal) throw Object.assign(new Error(principalFailureMessage(err).message), { code: err.code || 'unavailable' })
       throw err
     } finally {
       this._connectingClient = null
@@ -385,6 +499,7 @@ function describeConnectionFailure(reason) {
       return '--url must not embed credentials (ws://token@host/...) — pass the token via CHROXY_AGENT_CONTROL_TOKEN instead.'
     case 'insecure_remote_ws':
       return INSECURE_REMOTE_WS_REFUSAL
+
     default:
       return `could not resolve a daemon connection (${reason})`
   }
@@ -397,6 +512,9 @@ function describeConnectionFailure(reason) {
  * be spawned by an MCP host before (or independently of) the daemon starting.
  *
  * @param {object} [opts]
+ * @param {boolean} [opts.principal] - use a local Watch sign-in; forces readOnly
+ * @param {string} [opts.tokenFile] - Watch sign-in file (or CHROXY_AGENT_TOKEN_FILE)
+ * @param {string|number} [opts.port] - optional local port for principal mode
  * @param {boolean} [opts.readOnly]
  * @param {string} [opts.url] - explicit remote URL (never inferred)
  * @param {string} [opts.token] - explicit token for a remote URL
@@ -417,13 +535,16 @@ function describeConnectionFailure(reason) {
  * @returns {{ mcp: Server, clientManager: ClientManager }}
  */
 export function createAgentControlMcpServer(opts = {}) {
-  const readOnly = opts.readOnly === true
+  const principal = opts.principal === true
+  const readOnly = opts.readOnly === true || principal
   const clientManager = opts.clientManager || new ClientManager(
-    { explicitUrl: opts.url, explicitToken: opts.token, allowInsecureWs: opts.allowInsecureWs === true },
-    { readOnly, identityPublicKey: opts.identityPublicKey, allowCommandApprovals: opts.allowCommandApprovals === true, WebSocketImpl: opts.WebSocketImpl, buildInfo: opts.buildInfo },
+    principal ? { explicitUrl: opts.url, tokenFile: opts.tokenFile, port: opts.port }
+      : { explicitUrl: opts.url, explicitToken: opts.token, allowInsecureWs: opts.allowInsecureWs === true },
+    { readOnly, principal, identityPublicKey: opts.identityPublicKey, allowCommandApprovals: !principal && opts.allowCommandApprovals === true, WebSocketImpl: opts.WebSocketImpl, buildInfo: opts.buildInfo },
   )
 
-  const toolNames = Object.keys(TOOLS).filter((name) => readOnly ? !MUTATION_TOOL_NAMES.has(name) : true)
+  const toolTable = principal ? PRINCIPAL_TOOLS : TOOLS
+  const toolNames = Object.keys(toolTable).filter((name) => readOnly ? !MUTATION_TOOL_NAMES.has(name) : true)
 
   const mcp = new Server(
     { name: SERVER_NAME, version: SERVER_VERSION },
@@ -431,18 +552,20 @@ export function createAgentControlMcpServer(opts = {}) {
   )
 
   mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
-    tools: toolNames.map((name) => TOOLS[name].definition),
+    tools: toolNames.map((name) => toolTable[name].definition),
   }))
 
-  mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
+  mcp.setRequestHandler(CallToolRequestSchema, async (req, extra) => {
     const name = req.params.name
-    const tool = TOOLS[name]
-    if (!tool) return errorResult(`unknown tool: ${name}`)
-    // Hard gate — independent of what ListTools advertised. "read-only mode
-    // mutation tools must be absent AND unavailable by direct call."
+    // Hard gate — independent of what ListTools advertised, and checked BEFORE the
+    // tool lookup so it holds in principal mode too, where the mutation tools are not
+    // in the table at all. "read-only mode mutation tools must be absent AND
+    // unavailable by direct call."
     if (readOnly && MUTATION_TOOL_NAMES.has(name)) {
-      return errorResult(`'${name}' is a mutation tool and this agent-control server is running in --read-only mode`, { code: 'READ_ONLY_MODE' })
+      return errorResult(`'${name}' is a mutation tool and this agent-control server is running in ${principal ? '--principal (read-only observer)' : '--read-only'} mode`, { code: 'READ_ONLY_MODE' })
     }
+    const tool = Object.hasOwn(toolTable, name) ? toolTable[name] : null
+    if (!tool) return errorResult(`unknown tool: ${String(name).slice(0, 64)}`)
     // Runtime validation against the BOUNDED zod schema — the JSON Schema in
     // `definition.inputSchema` documents shape to the MCP host, but a
     // description is not a guard; this is the actual enforcement, run
@@ -452,10 +575,18 @@ export function createAgentControlMcpServer(opts = {}) {
       return errorResult(`invalid arguments for '${name}': ${parsed.error.issues.map((i) => `${i.path.join('.') || '(root)'}: ${i.message}`).join('; ')}`, { code: 'INVALID_ARGUMENTS' })
     }
     try {
-      const client = await clientManager.get()
-      return await tool.handler(client, parsed.data)
+      if (principal && name === 'chroxy_wait_events') {
+        return await withPrincipalWaitBudget(parsed.data, extra?.signal, async (waitExtra) => {
+          const observer = await clientManager.getObserver()
+          if (waitExtra.signal.aborted) throw Object.assign(new Error('Request cancelled.'), { code: 'CANCELLED' })
+          return tool.handler(observer, parsed.data, waitExtra)
+        })
+      }
+      const target = principal ? await clientManager.getObserver() : await clientManager.get()
+      return await tool.handler(target, parsed.data, extra)
     } catch (err) {
-      const message = redactPublicText(getErrorMessage(err), clientManager.lastToken)
+      const detail = principal && ['AUTH_DISABLED', 'auth_disabled', 'agents_off', 'AGENTS_OFF', 'expired', 'EXPIRED', 'connection_limit', 'audit_unavailable', 'NOT_CONNECTED'].includes(err.code) ? principalFailureMessage(err).message : getErrorMessage(err)
+      const message = redactPublicText(detail, clientManager.lastToken)
       logToStderr(`tool '${name}' failed:`, message)
       return errorResult(message, typeof err?.code === 'string' ? { code: redactPublicText(err.code, clientManager.lastToken) } : {})
     }
@@ -475,9 +606,15 @@ export async function main(options) {
         'pin-identity': { type: 'string' },
         'allow-command-approvals': { type: 'boolean' },
         'allow-insecure-ws': { type: 'boolean' },
+        principal: { type: 'boolean' },
+        'token-file': { type: 'string' },
+        port: { type: 'string' },
       },
     })
     return {
+      principal: values.principal,
+      tokenFile: values['token-file'],
+      port: values.port,
       readOnly: values['read-only'],
       url: values.url,
       identityPublicKey: values['pin-identity'],
@@ -485,6 +622,12 @@ export async function main(options) {
       allowInsecureWs: values['allow-insecure-ws'],
     }
   })()
+  if (parsed.principal === true) return mainPrincipal(parsed)
+  if (parsed.tokenFile !== undefined || parsed.port !== undefined) {
+    logToStderr('--token-file and --port require --principal.')
+    process.exitCode = 1
+    return
+  }
   const readOnly = parsed.readOnly === true
   const url = parsed.url
   const allowCommandApprovals = parsed.allowCommandApprovals === true
@@ -557,8 +700,40 @@ export async function main(options) {
     }
   }
 
-  const { mcp, clientManager } = createAgentControlMcpServer({ readOnly, url, token, identityPublicKey, allowCommandApprovals, allowInsecureWs })
+  logToStderr('NOTICE: agent-control uses the host token. Use --principal --token-file <path> for a Watch sign-in.')
 
+  const { mcp, clientManager } = createAgentControlMcpServer({ readOnly, url, token, identityPublicKey, allowCommandApprovals, allowInsecureWs })
+  await serveStdio(mcp, clientManager, `ready (readOnly=${readOnly}, target=${explicitTarget ? 'remote' : 'local'})`)
+}
+
+/**
+ * #9121: `--principal` startup. Fails fast (one stderr line, exitCode 1, nothing on
+ * stdout, nothing started) when the principal token file is unset, absent, untrusted
+ * or malformed, or when a URL override is present, so an MCP host never
+ * registers a server that can only fail. The check is the same resolver every
+ * connect uses. The token it reads is not kept here: each connect re-reads the file,
+ * so a rotated token takes effect on the next reconnect.
+ */
+async function mainPrincipal(parsed) {
+  const url = parsed.url
+  const identityPublicKey = parsed.identityPublicKey ?? process.env.CHROXY_AGENT_CONTROL_PIN
+  const check = resolvePrincipalConnectionTarget({ explicitUrl: url, tokenFile: parsed.tokenFile, port: parsed.port })
+  if (!check.ok) {
+    logToStderr(`refusing to start in --principal mode: ${principalTargetMessage(check)}`)
+    process.exitCode = 1
+    return
+  }
+  if (parsed.allowCommandApprovals === true) {
+    logToStderr('--allow-command-approvals has no effect: --principal mode is read-only, so chroxy_respond_permission (and every other mutation tool) is absent and hard-refused.')
+  }
+  if (parsed.allowInsecureWs === true) {
+    logToStderr('--allow-insecure-ws has no effect: --principal mode connects only to a loopback daemon URL.')
+  }
+  const { mcp, clientManager } = createAgentControlMcpServer({ principal: true, tokenFile: parsed.tokenFile, port: parsed.port, identityPublicKey })
+  await serveStdio(mcp, clientManager, 'ready (principal=true, readOnly=true, target=local)')
+}
+
+async function serveStdio(mcp, clientManager, readyLine) {
   let shuttingDown = false
   const shutdown = async (signal) => {
     if (shuttingDown) return
@@ -588,9 +763,7 @@ export async function main(options) {
   // names the host and port, so it is never forwarded. Not covered: text the
   // DAEMON itself sends (an auth_fail reason, a close reason) is passed through
   // token/secret redaction only, and the daemon does not know this client's URL.
-  // `explicitTarget` (hoisted above) counts `CHROXY_AGENT_CONTROL_URL` too —
-  // otherwise an env-configured remote target would be logged as 'local'.
-  logToStderr(`ready (readOnly=${readOnly}, target=${explicitTarget ? 'remote' : 'local'})`)
+  logToStderr(readyLine)
 }
 
 const isDirectRun = isEntryPoint(import.meta.url)
