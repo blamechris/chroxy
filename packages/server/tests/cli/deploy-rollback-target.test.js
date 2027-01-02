@@ -12,7 +12,7 @@ import { registerDeployCommand } from '../../src/cli/deploy-cmd.js'
 import { Supervisor } from '../../src/supervisor.js'
 
 const token = 'test-deploy-version-token'
-const noEarlier = 'There is no earlier working version to go back to. Deploy a fixed version, then start Chroxy.'
+const noEarlier = "There is no earlier working version to go back to. Chroxy keeps trying to start this one. If it doesn't recover, deploy a fixed version."
 const deployModule = new URL('../../src/cli/deploy-cmd.js', import.meta.url).href
 const platformModule = new URL('../../src/platform.js', import.meta.url).href
 const setupModule = fileURLToPath(new URL('../_setup.mjs', import.meta.url))
@@ -164,7 +164,7 @@ for (const failure of ['young', 'unreachable', 'wrong pid', 'unknown commit', 'm
     assert.equal(process.exitCode, undefined, 'a missing running version must not fail deploy')
     assert.deepEqual(tags(), [])
     assert.equal(existsSync(refFile()), false)
-    assert.ok(messages.some(message => message.includes('there is no earlier working version')))
+    assert.ok(messages.some(message => message.includes('There is no earlier working version')))
     if (failure === 'redirect') assert.equal(requests.length, 1, 'redirect must not be followed')
     if (failure === 'wrong pid') assert.equal(requests.length, 0, 'a mismatched record must not send the bearer')
     rollback(false)
@@ -182,7 +182,7 @@ it('keeps a valid older record when the running version is too young', async () 
   await deploy()
   assert.equal(readFileSync(refFile(), 'utf8'), a)
   assert.deepEqual(tags(), ['known-good-broken', 'known-good-old'])
-  assert.ok(messages.some(message => message.includes(`rollback would use earlier version ${a.slice(0, 8)}`)))
+  assert.ok(messages.some(message => message.includes(`A rollback would try ${a.slice(0, 8)}, the last version on record`)))
   rollback(true)
   assert.equal(git(['rev-parse', 'HEAD']), a)
 })
@@ -194,7 +194,7 @@ it('does not promise rollback to an old unproven record equal to HEAD', async ()
   await deploy()
   assert.equal(readFileSync(refFile(), 'utf8'), b.slice(0, 12))
   assert.deepEqual(tags(), ['known-good-old'])
-  assert.ok(messages.some(message => message.includes('there is no earlier working version')))
+  assert.ok(messages.some(message => message.includes('There is no earlier working version')))
   rollback(false)
   assert.ok(messages.includes(noEarlier))
 })
@@ -203,20 +203,20 @@ it('does not promise rollback for an untagged record', async () => {
   writeFileSync(refFile(), a)
   await serve((_req, res) => res.end(JSON.stringify({ commit: b, startedAt: ago(40) })))
   await deploy()
-  assert.ok(messages.some(message => message.includes('there is no earlier working version')))
+  assert.ok(messages.some(message => message.includes('There is no earlier working version')))
   rollback(false)
 })
 
 it('does not replace the ref when tag creation fails', async () => {
-  git(['tag', 'known-good-42', b])
-  git(['tag', 'known-good-old', a])
+  git(['tag', 'known-good-42', a])
   writeFileSync(refFile(), a)
   mock.method(Date, 'now', () => 42)
   await serve((_req, res) => res.end(JSON.stringify({ commit: b, startedAt: ago(61) })))
   await deploy()
   assert.equal(readFileSync(refFile(), 'utf8'), a)
-  assert.equal(git(['rev-parse', 'known-good-42']), b)
-  assert.ok(messages.some(message => message.includes(`rollback would use earlier version ${a.slice(0, 8)}`)))
+  assert.equal(git(['rev-parse', 'known-good-42']), a)
+  assert.ok(messages.some(message => message.includes('git or the config folder refused the write')))
+  assert.ok(messages.some(message => message.includes(`A rollback would try ${a.slice(0, 8)}, the last version on record`)))
 })
 
 for (const refusal of ['dead supervisor', 'Windows', 'dry run']) {
@@ -261,13 +261,60 @@ it('prunes to five while keeping a current-ref tag outside the newest five', asy
       env: { ...process.env, GIT_COMMITTER_DATE: '2030-01-01T00:00:00Z' },
     })
   }
-  mock.method(Date, 'now', () => 42)
   await serve()
   await deploy()
   assert.equal(tags().length, 5)
-  assert.ok(tags().includes('known-good-42'))
-  assert.ok(tags().includes('known-good-existing'), 'every tag matching the current ref must survive')
-  assert.equal(git(['rev-parse', 'known-good-42^{commit}']), a)
+  assert.ok(tags().includes('known-good-existing'), 'the tag on the recorded commit must survive')
   assert.equal(readFileSync(refFile(), 'utf8'), a)
   rollback(true)
+})
+
+it('keeps one tag for a commit that is deployed over repeatedly', async () => {
+  await serve()
+  for (let i = 0; i < 3; i++) await deploy()
+  assert.equal(tags().length, 1)
+  assert.equal(readFileSync(refFile(), 'utf8'), a)
+})
+
+it('prunes past a tag that does not name a commit', async () => {
+  git(['tag', '-a', 'known-good-broken', `${a}^{tree}`, '-m', 'not a commit'])
+  for (let i = 0; i < 7; i++) git(['tag', `known-good-old-${i}`, b])
+  await serve()
+  await deploy()
+  assert.equal(tags().length, 5)
+  assert.equal(readFileSync(refFile(), 'utf8'), a)
+})
+
+it('records the version when git is set to sign tags', async () => {
+  git(['config', 'tag.gpgSign', 'true'])
+  git(['config', 'gpg.program', 'false'])
+  await serve()
+  await deploy()
+  assert.equal(readFileSync(refFile(), 'utf8'), a)
+})
+
+it('deploys a clean checkout that uses a local clean filter', async () => {
+  git(['config', 'filter.upper.clean', 'tr a-z A-Z'])
+  writeFileSync('.gitattributes', 'word.txt filter=upper\n')
+  writeFileSync('word.txt', 'lower\n')
+  git(['add', '--', '.gitattributes', 'word.txt'])
+  git(['commit', '-qm', 'filtered file'])
+  writeFileSync('word.txt', 'lower\n')
+  await serve()
+  await deploy()
+  assert.equal(process.exitCode, undefined)
+  assert.equal(signals.at(-1).signal, 'SIGUSR2')
+})
+
+it('names a record that a rollback may still refuse only as one it would try', async () => {
+  git(['tag', 'known-good-old', a])
+  writeFileSync(refFile(), a)
+  writeFileSync('packages/server/state-lock-protocol', '2\n')
+  git(['add', '--', 'packages/server/state-lock-protocol'])
+  git(['commit', '-qm', 'protocol two'])
+  await serve((_req, res) => res.end(JSON.stringify({ commit: b, startedAt: ago(5) })))
+  await deploy()
+  assert.ok(messages.some(message => message.includes(`has not been up for 60 seconds. A rollback would try ${a.slice(0, 8)}`)))
+  rollback(false)
+  assert.ok(messages.some(message => message.includes("can't safely use this data folder")))
 })

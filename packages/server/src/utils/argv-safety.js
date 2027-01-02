@@ -347,7 +347,7 @@ export const AUDITED_SINKS = [
   {
     file: 'cli/deploy-cmd.js',
     match: 'tag',
-    reason: "tag comes only from knownGoodTags(), whose git glob requires the literal 'known-good-' prefix. Pruning skips every tag resolving to the current known-good commit. CLI-only.",
+    reason: "tag comes only from knownGoodTags(), whose git glob requires the literal 'known-good-' prefix. Pruning keeps a tag on the current known-good commit. CLI-only.",
   },
   {
     file: 'cli/deploy-cmd.js',

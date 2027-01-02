@@ -68,8 +68,10 @@ describe('rollback protocol floor', () => {
     assert.equal(git(['rev-parse', 'HEAD']), locked)
   })
   it('real rollback permits a tagged target with the same protocol', () => {
+    git(['commit', '--allow-empty', '-qm', 'later, same protocol'])
     writeFileSync(supervisor._knownGoodFile, locked)
     assert.equal(supervisor._rollbackToKnownGood(), true)
+    assert.equal(git(['rev-parse', 'HEAD']), locked)
   })
   it('remembers the startup protocol after HEAD moves back', () => {
     git(['checkout', '-q', legacy])

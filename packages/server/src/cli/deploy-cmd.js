@@ -73,21 +73,36 @@ function knownGoodTags() {
   }).trim().split('\n').filter(Boolean)
 }
 
+// Null when the tag doesn't name a commit.
 function tagCommit(tag) {
-  return execFileWithGitConfigSync('git', ['rev-parse', '--verify', `${tag}^{commit}`], {
-    encoding: 'utf-8', timeout: 5000, stdio: 'pipe',
-  }).trim()
+  try {
+    return execFileWithGitConfigSync('git', ['rev-parse', '--verify', `${tag}^{commit}`], {
+      encoding: 'utf-8', timeout: 5000, stdio: 'pipe',
+    }).trim()
+  } catch {
+    return null
+  }
 }
 
 async function recordRunningCommit(supervisorPid, knownGoodFile) {
   let recorded = null
+  let why = 'the running server did not answer'
   try {
     // The commit the server started from, in its own checkout; HEAD may have moved since.
     const running = await runningServer(supervisorPid)
-    if (Date.now() - Date.parse(running?.startedAt) >= RAN_WELL_MS) recorded = resolveCommit(running.commit)
+    if (running) {
+      if (Date.now() - Date.parse(running.startedAt) >= RAN_WELL_MS) {
+        recorded = resolveCommit(running.commit)
+        why = 'its commit is not in this repository'
+      } else why = 'it has not been up for 60 seconds'
+    }
     if (recorded) {
-      const tagName = `known-good-${Date.now()}`
-      execFileWithGitConfigSync('git', ['tag', tagName, recorded], { stdio: 'pipe', timeout: 5000 })
+      why = 'git or the config folder refused the write'
+      let tagName = knownGoodTags().find(tag => tagCommit(tag) === recorded)
+      if (!tagName) {
+        tagName = `known-good-${Date.now()}`
+        execFileWithGitConfigSync('git', ['tag', '--no-sign', tagName, recorded], { stdio: 'pipe', timeout: 5000 })
+      }
       writeFileAtomic(knownGoodFile, recorded)
       console.log(`[deploy] Recorded running version ${recorded.slice(0, 8)} as ${tagName}`)
     }
@@ -101,23 +116,19 @@ async function recordRunningCommit(supervisorPid, knownGoodFile) {
       const ref = existsSync(knownGoodFile) ? readFileSync(knownGoodFile, 'utf-8').trim() : null
       const commit = resolveCommit(ref)
       const head = execFileWithGitConfigSync('git', ['rev-parse', '--verify', 'HEAD^{commit}'], { encoding: 'utf-8', timeout: 5000, stdio: 'pipe' }).trim()
-      if (commit && commit !== head && knownGoodTags().some(tag => {
-        try { return tagCommit(tag) === commit } catch { return false }
-      })) earlier = commit
+      if (commit && commit !== head && knownGoodTags().some(tag => tagCommit(tag) === commit)) earlier = commit
     } catch { /* An unverifiable record cannot promise a rollback. */ }
     console.log(earlier
-      ? `[deploy] Could not record the running version; rollback would use earlier version ${earlier.slice(0, 8)}.`
-      : '[deploy] Could not record the running version; there is no earlier working version to go back to.')
+      ? `[deploy] Could not record the running version: ${why}. A rollback would try ${earlier.slice(0, 8)}, the last version on record.`
+      : `[deploy] Could not record the running version: ${why}. There is no earlier working version to go back to.`)
     return
   }
 
   try {
     const tags = knownGoodTags().map(tag => ({ tag, commit: tagCommit(tag) }))
-    const protectedCount = tags.filter(({ commit }) => commit === recorded).length
-    let keep = Math.max(0, 5 - protectedCount)
-    for (const { tag, commit } of tags) {
-      if (commit === recorded) continue
-      if (keep-- > 0) continue
+    const current = tags.filter(({ commit }) => commit === recorded)
+    const others = tags.filter(({ commit }) => commit !== recorded)
+    for (const { tag } of [...current, ...others].slice(5)) {
       execFileWithGitConfigSync('git', ['tag', '-d', tag], { stdio: 'pipe', timeout: 5000 })
     }
   } catch {
@@ -169,7 +180,7 @@ export function registerDeployCommand(program) {
         // 1. Pre-checks
         console.log('\n[deploy] Pre-checks...')
 
-        const gitStatus = execFileWithGitConfigSync('git', ['status', '--porcelain'], { encoding: 'utf-8' }).trim()
+        const gitStatus = execFileSync('git', ['status', '--porcelain'], { encoding: 'utf-8' }).trim()
         if (gitStatus) {
           console.error('[deploy] Working tree is not clean. Commit or stash changes first.')
           console.error(gitStatus)
@@ -208,7 +219,7 @@ export function registerDeployCommand(program) {
           console.warn(`[deploy] Ignoring malformed known-good ref ${JSON.stringify(knownGoodRef.slice(0, 64))} in ${KNOWN_GOOD_FILE} — syntax-checking all server sources instead.`)
         }
 
-        const jsFiles = execFileWithGitConfigSync('git', gitChangedServerFilesArgv(knownGoodRef), { encoding: 'utf-8' })
+        const jsFiles = execFileSync('git', gitChangedServerFilesArgv(knownGoodRef), { encoding: 'utf-8' })
           .trim().split('\n').filter((f) => f.endsWith('.js'))
 
         let validationErrors = 0
@@ -258,7 +269,7 @@ export function registerDeployCommand(program) {
           return
         }
 
-        const protocol = execFileWithGitConfigSync('git', ['ls-tree', '--full-tree', '--name-only', 'HEAD', '--', 'packages/server/state-lock-protocol'], { encoding: 'utf-8' }).trim()
+        const protocol = execFileSync('git', ['ls-tree', '--full-tree', '--name-only', 'HEAD', '--', 'packages/server/state-lock-protocol'], { encoding: 'utf-8' }).trim()
         if (protocol) {
           const connection = readBoundedJson(join(configDir(), 'connection.json'))
           const pid = existsSync(PID_FILE) ? Number(readFileSync(PID_FILE, 'utf-8').trim()) : NaN

@@ -188,4 +188,25 @@ describe('Supervisor rollback circuit breaker', () => {
     assert.ok(supervisor._restartTimer !== null, 'a restart timer should be scheduled after successful rollback')
     assert.strictEqual(supervisor._restartDelayMs, 2000, 'restart delay should be 2000ms after rollback')
   })
+
+  it('keeps to the ordinary restart limit when there is no earlier version', async () => {
+    const { supervisor } = setup()
+    supervisor._rollbackToKnownGood = Supervisor.prototype._rollbackToKnownGood
+    await supervisor.start()
+
+    supervisor.lastChild.simulateReady()
+    await supervisor.restartChild()
+    supervisor.lastChild.simulateExit(0, 'SIGTERM')
+    for (let i = 0; i < 3; i++) {
+      clearTimeout(supervisor._restartTimer)
+      supervisor.startChild()
+      supervisor.lastChild.simulateExit(1)
+      await new Promise(r => setTimeout(r, 50))
+    }
+
+    assert.strictEqual(supervisor._exitCalled, null, 'the supervisor must keep running')
+    assert.strictEqual(supervisor._deployAttempt, null)
+    assert.ok(supervisor._restartTimer, 'another start must be scheduled')
+    assert.ok(supervisor._restartCount >= 3, 'the crashes still count toward the restart limit')
+  })
 })

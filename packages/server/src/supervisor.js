@@ -48,6 +48,7 @@ const DRAIN_TIMEOUT = 30000
 const PUBLISH_RETRY_MS = 5000
 const RESTART_BACKOFFS = [2000, 2000, 3000, 3000, 5000, 5000, 8000, 8000, 10000, 10000]
 const DEPLOY_STABLE_MS = 60000
+const NO_EARLIER_VERSION = "There is no earlier working version to go back to. Chroxy keeps trying to start this one. If it doesn't recover, deploy a fixed version."
 const MAX_DEPLOY_FAILURES = 3
 const MAX_STANDBY_EADDRINUSE_RETRIES = 20
 const STANDBY_EADDRINUSE_RETRY_DELAY_MS = 500
@@ -143,6 +144,7 @@ export class Supervisor extends EventEmitter {
     // Deploy rollback tracking
     this._nodeArgs = [...process.execArgv]
     this._deployAttempt = null
+    this._noEarlierVersion = false
     this._rollbackHeads = new Set()
     this._rollbackHeadUnknown = new Set()
     this._startupHeadCapture = this._rememberDeployHead()
@@ -840,10 +842,14 @@ export class Supervisor extends EventEmitter {
               this._restartTimer = setTimeout(() => this.startChild(), 2000)
               return
             }
-            this._log.error('Rollback failed — exiting to prevent crash loop')
-            this._removeDiscovery()
-            this._exit(1)
-            return
+            if (!this._noEarlierVersion) {
+              this._log.error('Rollback failed — exiting to prevent crash loop')
+              this._removeDiscovery()
+              this._exit(1)
+              return
+            }
+            // Nothing to go back to: the ordinary restart limit applies from here.
+            this._deployAttempt = null
           }
         }
 
@@ -1132,8 +1138,10 @@ export class Supervisor extends EventEmitter {
    *    machine compromise.
    */
   _rollbackToKnownGood() {
+    this._noEarlierVersion = false
     if (!existsSync(this._knownGoodFile)) {
-      this._log.error('There is no earlier working version to go back to. Deploy a fixed version, then start Chroxy.')
+      this._noEarlierVersion = true
+      this._log.error(NO_EARLIER_VERSION)
       return false
     }
 
@@ -1204,7 +1212,8 @@ export class Supervisor extends EventEmitter {
 
       const head = execFileWithGitConfigSync('git', ['rev-parse', '--verify', 'HEAD^{commit}'], { encoding: 'utf-8', timeout: 5000, cwd: repoRoot, stdio: ['ignore', 'pipe', 'pipe'] }).trim()
       if (head === refFullSha) {
-        this._log.error('There is no earlier working version to go back to. Deploy a fixed version, then start Chroxy.')
+        this._noEarlierVersion = true
+        this._log.error(NO_EARLIER_VERSION)
         return false
       }
 

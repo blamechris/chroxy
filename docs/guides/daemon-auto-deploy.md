@@ -17,9 +17,11 @@ A refused preflight preserves the earlier attempt.
 Just before requesting a restart, deploy asks the running server for its commit
 and start time. A version that has run for at least 60 seconds is tagged and recorded
 as known good, even when redeploying that same version. If it cannot be recorded,
-deploy keeps an existing valid record and says which earlier version rollback
-would use, or that there is none. Rollback never checks out the commit already
-at HEAD. With no earlier working version, deploy a fixed version, then start Chroxy.
+deploy says why, keeps an existing valid record and names the version a rollback
+would try, or says that there is none. The supervisor still checks that version
+before using it. Rollback never checks out the commit already at HEAD. With no
+earlier working version, Chroxy keeps trying to start the new one up to its
+ordinary restart limit; deploy a fixed version if it doesn't recover.
 
 The supervisor refuses rollback when Git cannot establish compatibility, or when
 the target's tracked `packages/server/state-lock-protocol` value differs from one
