@@ -1517,8 +1517,9 @@ export class WsServer {
       this._principalJournal.setTimeObserver((time) => this._principalStore?.observeTime(time))
       this._principalJournal.setCoverage((id) => {
         const readers = new Map()
+        const opts = this._principalPolicyOpts()
         for (const { principal, key, since } of this._principalStore?.historyReaders() ?? []) {
-          if (principalMaySee({ principal }, id, 'observe', this._principalPolicyOpts()).ok) readers.set(principal.principalId, { key, since })
+          if (principalMaySee({ principal }, id, 'observe', opts).ok) readers.set(principal.principalId, { key, since })
         }
         return readers
       })

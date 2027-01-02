@@ -13,7 +13,7 @@ const NUMBER_FIELDS = ['gen', 'count', 'length']
 
 /** One printable line or field, including C1 and Unicode formatting controls. */
 export function printableAuditField(value) {
-  return stripVTControlCharacters(String(value)).replace(/[\p{Cc}\p{Cf}]/gu, '')
+  return stripVTControlCharacters(String(value)).replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, '')
 }
 
 /** null is a damaged line, undefined an unrelated valid audit record. */
@@ -27,13 +27,13 @@ function parseLine(line) {
       message = outer.msg
       timestamp = outer.ts
     } else {
-      const match = /^(\S+) \[AUDIT\] \[([^\]]+)\] (.*)$/.exec(line)
+      const match = /^(\S+) \[AUDIT\] \[([^\]]+)\] ([\s\S]*)$/.exec(line)
       if (!match) return null
       if (match[2] !== 'agent-audit') return undefined
       timestamp = match[1]
       message = match[3]
     }
-    const match = /^(attempt|outcome) (\{.*\})$/.exec(message)
+    const match = /^(attempt|outcome) (\{[\s\S]*\})$/.exec(message)
     if (!match) return null
     const fields = JSON.parse(match[2])
     const overflow = match[1] === 'outcome' && fields.action === 'refusal_overflow'
@@ -48,8 +48,11 @@ function parseLine(line) {
       if (Number.isSafeInteger(fields[key]) && fields[key] >= 0) record[key] = fields[key]
     }
     if (typeof fields.collapsed === 'boolean') record.collapsed = fields.collapsed
-    // Label matching uses the original value, independently of terminal projection.
-    return { record, label: fields.label }
+    const allAgents = fields.principalId === undefined && fields.label === undefined
+      && ['disable', 'enable', 'refusal_overflow'].includes(fields.action)
+    if (allAgents) record.label = '(all agents)'
+    // Select using original values, independently of clipping and terminal projection.
+    return { record, label: fields.label, principalId: fields.principalId, allAgents }
   } catch { return null }
 }
 
@@ -135,7 +138,7 @@ export async function readPrincipalAuditLog({ label, limit = PRINCIPAL_LOG_DEFAU
         if (line === '') continue
         const parsed = line === null ? null : parseLine(line)
         if (parsed === null) { skippedLines++; continue }
-        if (parsed === undefined || (label !== undefined && parsed.label !== label)) continue
+        if (parsed === undefined || (label !== undefined && parsed.label !== label && parsed.principalId !== label && !parsed.allAgents)) continue
         ring[total % limit] = parsed.record
         total++
       }
@@ -143,5 +146,5 @@ export async function readPrincipalAuditLog({ label, limit = PRINCIPAL_LOG_DEFAU
   } finally { await closeSnapshot(snapshot) }
   const count = Math.min(total, limit)
   const start = total > limit ? total % limit : 0
-  return { records: Array.from({ length: count }, (_, i) => ring[(start + i) % limit]), skippedLines }
+  return { records: Array.from({ length: count }, (_, i) => ring[(start + i) % limit]), skippedLines, hasLogFiles: snapshot.length > 0 }
 }

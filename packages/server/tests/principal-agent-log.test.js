@@ -28,7 +28,7 @@ function fixture() {
   const err = []
   return {
     logDir, path: join(logDir, 'chroxy-audit.log'), out, err,
-    deps: { logDir, out: (line) => out.push(line), err: (line) => err.push(line), connect: () => { throw new Error('log does not contact the daemon') } },
+    deps: { readConfig: () => ({}), logDir, out: (line) => out.push(line), err: (line) => err.push(line), connect: () => { throw new Error('log does not contact the daemon') } },
   }
 }
 
@@ -203,11 +203,11 @@ describe('chroxy agent log', () => {
     const f = fixture()
     let r = await agentCommand.runAgentLog('missing', {}, f.deps)
     assert.equal(r.ok, true)
-    assert.ok(/no.*records/i.test(f.out.pop()))
+    assert.equal(f.out.pop(), `No log file yet in ${f.logDir}.`)
     writeFileSync(f.path, line(1))
     r = await agentCommand.runAgentLog('missing', {}, f.deps)
     assert.equal(r.ok, true)
-    assert.ok(/no.*records/i.test(f.out.pop()))
+    assert.equal(f.out.pop(), `No records for \"missing\" in ${f.logDir}.`)
     assert.deepEqual(f.err, [])
   })
 
@@ -221,7 +221,7 @@ describe('chroxy agent log', () => {
     const plain = execFileSync(process.execPath, [
       '--import', './tests/_setup.mjs', 'src/cli.js', 'agent', 'log', 'missing',
     ], { encoding: 'utf8', timeout: 20_000, env: { ...process.env, CHROXY_CONFIG_DIR: join(f.logDir, '..') } })
-    assert.equal(plain.trim(), 'No agent audit records.')
+    assert.equal(plain.trim(), `No records for \"missing\" in ${f.logDir}.`)
   })
 
   it('reports an unreadable log as a failure without connecting', async () => {
@@ -231,6 +231,111 @@ describe('chroxy agent log', () => {
     assert.equal(r.ok, false)
     assert.equal(r.reason, 'unavailable')
     assert.ok(f.err[0].includes('Could not read agent audit log:'))
+  })
+
+
+  it('names all four empty-result cases and preserves JSON arrays', async () => {
+    const f = fixture()
+    assert.equal((await agentCommand.runAgentLog(undefined, {}, f.deps)).ok, true)
+    assert.equal(f.out.pop(), `No log file yet in ${f.logDir}.`)
+    writeFileSync(f.path, '')
+    assert.equal((await agentCommand.runAgentLog(undefined, {}, f.deps)).ok, true)
+    assert.equal(f.out.pop(), `No records at all in ${f.logDir}.`)
+    await agentCommand.runAgentLog('missing', { json: true }, f.deps)
+    assert.equal(f.out.pop(), '[]')
+    assert.equal(f.err.pop(), `No records for "missing" in ${f.logDir}.`)
+    const previous = process.env.CHROXY_NO_FILE_LOGGING
+    process.env.CHROXY_NO_FILE_LOGGING = '1'
+    try {
+      assert.equal((await agentCommand.runAgentLog(undefined, {}, f.deps)).ok, true)
+      assert.equal(f.out.pop(), `File logging is off; log folder: ${f.logDir}.`)
+    } finally {
+      if (previous === undefined) delete process.env.CHROXY_NO_FILE_LOGGING
+      else process.env.CHROXY_NO_FILE_LOGGING = previous
+    }
+  })
+
+  it('filters by id or reused label and includes every-agent transitions and overflow', async () => {
+    const f = fixture()
+    const all = (action) => line(0, undefined, { principalId: undefined, label: undefined, action, result: action === 'refusal_overflow' ? undefined : 'enabled' })
+    writeFileSync(f.path, line(1, 'reused', { action: 'sign_in' }) + line(2, 'reused', { action: 'sign_in' })
+      + line(3, 'other') + all('disable') + all('enable') + all('refusal_overflow'))
+    let r = await agentCommand.runAgentLog('p-1', {}, f.deps)
+    assert.equal(r.records.length, 4)
+    assert.deepEqual(r.records.slice(1).map((record) => record.label), Array(3).fill('(all agents)'))
+    assert.equal(f.out.filter((text) => text.includes('"(all agents)"')).length, 3)
+    f.out.length = 0
+    r = await agentCommand.runAgentLog('reused', {}, f.deps)
+    assert.equal(r.records.length, 5)
+    assert.ok(f.out[0].includes('id=p-1') || f.out[0].includes('principalId=p-1'))
+    assert.ok(f.out[1].includes('principalId=p-2'))
+    r = await agentCommand.runAgentLog('other', { json: true }, f.deps)
+    assert.equal(r.records.length, 4)
+  })
+
+  it('quotes ambiguous plain values, parses Unicode separators and clips fields to 256 characters', async () => {
+    const f = fixture()
+    const reason = 'a reason with "quotes"=value'
+    writeFileSync(f.path, line(1, 'two words', { ts: 'a timestamp=value', reason, sessionId: 'a=b', requestId: 'say"hi', action: 'read\u2028more\u2029', sha256: 'x'.repeat(256) + 'cut' }))
+    const r = await agentCommand.runAgentLog(undefined, {}, f.deps)
+    assert.equal(r.ok, true)
+    assert.equal(r.skippedLines, 0)
+    assert.equal(r.records[0].action, 'readmore')
+    assert.equal(r.records[0].sha256, 'x'.repeat(256))
+    assert.ok(f.out[0].startsWith('"a timestamp=value" '))
+    assert.ok(f.out[0].includes('"two words"'))
+    assert.ok(f.out[0].includes(`reason=${JSON.stringify(reason)}`))
+    assert.ok(f.out[0].includes('sessionId="a=b"'))
+    assert.ok(f.out[0].includes(`requestId=${JSON.stringify('say"hi')}`))
+    assert.equal(/[\u2028\u2029]/u.test(f.out[0]), false)
+  })
+
+  it('never reads beyond a captured file size when new records arrive during scanning', async () => {
+    const f = fixture()
+    writeFileSync(f.path, line(1))
+    const capturedSize = Buffer.byteLength(line(1))
+    const originalOpen = fs.promises.open
+    let appended = false
+    const reads = []
+    mock.method(fs.promises, 'open', async (...args) => {
+      const file = await originalOpen(...args)
+      if (args[0] === f.path) {
+        const read = file.read.bind(file)
+        mock.method(file, 'read', async (buffer, offset, length, position) => {
+          reads.push({ length, position })
+          if (!appended) { appended = true; appendFileSync(f.path, line(2)) }
+          return read(buffer, offset, length, position)
+        })
+      }
+      return file
+    })
+    syncBuiltinESMExports()
+    const r = await agentCommand.runAgentLog(undefined, { json: true }, f.deps)
+    assert.equal(appended, true)
+    assert.deepEqual(r.records.map((record) => record.count), [1])
+    assert.ok(reads.length > 0)
+    assert.ok(reads.every(({ length, position }) => length <= 64 * 1024 && position + length <= capturedSize))
+  })
+
+  it('the offline command shares daemon config and environment log-folder precedence', () => {
+    const f = fixture()
+    const configDir = join(f.logDir, '..')
+    const custom = join(configDir, 'custom')
+    mkdirSync(custom)
+    writeFileSync(join(custom, 'chroxy-audit.log'), line(7))
+    writeFileSync(f.path, line(8))
+    const run = () => JSON.parse(execFileSync(process.execPath, [
+      '--import', './tests/_setup.mjs', 'src/cli.js', 'agent', 'log', '--json',
+    ], { encoding: 'utf8', timeout: 20_000, env: { ...process.env, CHROXY_CONFIG_DIR: configDir, CHROXY_LOG_DIR: custom } }))
+    assert.deepEqual(run().map((record) => record.count), [7], 'environment beats default')
+    writeFileSync(join(configDir, 'config.json'), JSON.stringify({ logDir: f.logDir }))
+    assert.deepEqual(run().map((record) => record.count), [8], 'config beats environment')
+  })
+
+  it('documents reused labels, ids and every-agent records', () => {
+    const docs = readFileSync(new URL('../../../docs/security/agent-principals.md', import.meta.url), 'utf8')
+    assert.ok(docs.includes('A reused label selects both sign-ins; each line includes its principal id.'))
+    assert.ok(docs.includes('config `logDir`, then `CHROXY_LOG_DIR`, then `<config dir>/logs`'))
   })
 
   it('validates the limit before reading and registers the real CLI options', async () => {

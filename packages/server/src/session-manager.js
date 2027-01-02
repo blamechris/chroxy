@@ -2296,11 +2296,11 @@ export class SessionManager extends EventEmitter {
       // (A restored worktree, rebound or recreated below, is at the path checked above.)
       const worktreeDenial = claudeConfigDirCwdDenial(worktreeDir)
       if (worktreeDenial) throw new SessionDirectoryError(worktreeDenial, worktreeDir)
-      this._addDetachedWorktree(baseCwd, worktreeDir)
+      worktreeRepoDir = realpathSync.native(baseCwd)
+      this._addDetachedWorktree(worktreeRepoDir, worktreeDir)
 
       resolvedCwd = worktreeDir
       worktreePath = worktreeDir
-      worktreeRepoDir = baseCwd
       log.info(`Created worktree for session ${sessionId} at ${worktreeDir}`)
     }
 

@@ -37,6 +37,8 @@
 
 import { realpathSync } from 'node:fs'
 import { sep } from 'node:path'
+import { configPath } from './config-dir.js'
+import { checkedWorktreeOrigin } from './principal-worktree-origin.js'
 import { principalAuditor } from './principal-audit.js'
 import { refuseBoundMessage } from './bound-client-policy.js'
 import { redactBounded } from './redaction.js'
@@ -484,7 +486,8 @@ export function refusePrincipalMessage(ws, client, msg, ctx) {
  * @property {(sessionId: string) => string|null|undefined} [sessionCwd]
  *   resolves a session's cwd (the grant may be a cwd root)
  * @property {(sessionId: string) => string|null|undefined} [sessionOrigin]
- *   recorded project folder of a Chroxy-managed worktree, never inferred from Git or a path
+ *   recorded project folder of a Chroxy-managed worktree, checked against its current Git link
+ * @property {(sessionId: string) => string[]} [sessionDirectories] Pass-local resolved folders.
  * @property {(sessionId: string) => boolean} [sessionExists]
  *   when given, a session that does not exist is never granted
  * @property {(sessionId: string) => string|null} [sessionName] Current principal-visible name.
@@ -497,6 +500,15 @@ function underRoot(root, dir) {
   return dir === root || dir.startsWith(root.endsWith(sep) ? root : root + sep)
 }
 
+function resolveSessionDirectories(sessionId, opts, realpath) {
+  const directories = []
+  for (const path of [opts.sessionCwd?.(sessionId), opts.sessionOrigin?.(sessionId)]) {
+    if (typeof path !== 'string' || path.length === 0) continue
+    try { directories.push(realpath(path)) } catch { /* missing folders do not match */ }
+  }
+  return directories
+}
+
 function grantCovers(constraints, sessionId, opts) {
   if (constraints == null || typeof constraints !== 'object') return false
   const ids = constraints.sessionIds
@@ -504,12 +516,7 @@ function grantCovers(constraints, sessionId, opts) {
   const roots = constraints.cwdRoots
   if (!Array.isArray(roots) || roots.length === 0) return false
   const realpath = opts.realpath ?? realpathSync.native
-  const paths = [opts.sessionCwd?.(sessionId), opts.sessionOrigin?.(sessionId)]
-  const directories = []
-  for (const path of paths) {
-    if (typeof path !== 'string' || path.length === 0) continue
-    try { directories.push(realpath(path)) } catch { /* missing folders do not match */ }
-  }
+  const directories = opts.sessionDirectories ? opts.sessionDirectories(sessionId) : resolveSessionDirectories(sessionId, opts, realpath)
   if (directories.length === 0) return false
   return roots.some((root) => {
     if (typeof root !== 'string' || root.length === 0) return false
@@ -563,25 +570,6 @@ export function principalMaySee(client, sessionId, need, opts = {}) {
   return { ok: true }
 }
 
-// Entry identities live as long as their sessions. Cache only the immutable binding,
-// never filesystem liveness: realpath is rechecked for each access, including recording.
-const sessionOrigins = new WeakMap()
-
-function recordedSessionOrigin(entry) {
-  if (!entry || typeof entry !== 'object') return null
-  const { worktreePath, worktreeRepoDir } = entry
-  let cached = sessionOrigins.get(entry)
-  if (!cached || cached.worktreePath !== worktreePath || cached.worktreeRepoDir !== worktreeRepoDir) {
-    cached = {
-      worktreePath, worktreeRepoDir,
-      origin: typeof worktreePath === 'string' && worktreePath.length > 0
-        && typeof worktreeRepoDir === 'string' && worktreeRepoDir.length > 0 ? worktreeRepoDir : null,
-    }
-    sessionOrigins.set(entry, cached)
-  }
-  return cached.origin
-}
-
 /**
  * The policy inputs a handler can derive from its context. Session lookups go
  * through the session manager; the lease lookup is read from `ctx.services` when
@@ -593,16 +581,38 @@ export function principalPolicyOptsFromCtx(ctx) {
   const manager = ctx?.sessions?.sessionManager
   const entryFor = (id) => (typeof manager?.getSession === 'function' ? manager.getSession(id) : null)
   const leases = ctx?.services?.principalLeases
-  return {
+  // These maps belong only to this synchronous evaluation, never to a session.
+  const resolved = new Map()
+  const origins = new Map()
+  const directories = new Map()
+  const realpath = (path) => {
+    if (!resolved.has(path)) {
+      try { resolved.set(path, realpathSync.native(path)) } catch { resolved.set(path, null) }
+    }
+    const value = resolved.get(path)
+    if (value === null) throw new Error('Folder is unavailable')
+    return value
+  }
+  const opts = {
+    realpath,
     sessionCwd: (id) => {
       const entry = entryFor(id)
       return entry?.cwd ?? entry?.session?.cwd ?? null
     },
-    sessionOrigin: (id) => recordedSessionOrigin(entryFor(id)),
+    sessionOrigin: (id) => {
+      if (!origins.has(id)) origins.set(id, checkedWorktreeOrigin(entryFor(id), id,
+        manager?._worktreeBase || configPath('worktrees'), realpath))
+      return origins.get(id)
+    },
     sessionExists: (id) => entryFor(id) != null,
     sessionName: (id) => principalSessionName(entryFor(id)),
     leaseFor: typeof leases?.leaseFor === 'function' ? (c, id) => leases.leaseFor(c, id) : undefined,
   }
+  opts.sessionDirectories = (id) => {
+    if (!directories.has(id)) directories.set(id, resolveSessionDirectories(id, opts, realpath))
+    return directories.get(id)
+  }
+  return opts
 }
 
 /**

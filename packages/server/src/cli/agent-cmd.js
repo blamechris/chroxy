@@ -3,7 +3,7 @@
  *
  *   chroxy agent grant --label <label> --scope <tier> (--session <id> | --cwd <root>) [--ttl <dur>]
  *   chroxy agent list
- *   chroxy agent log [label] [--limit <count>] [--json]
+ *   chroxy agent log [label-or-principalId] [--limit <count>] [--json]
  *   chroxy agent revoke <label-or-principalId>
  *   chroxy agent disable --all | --label <label>
  *   chroxy agent enable --all | --label <label>
@@ -17,6 +17,8 @@
  * "agent principals not yet enabled" and exits non-zero without contacting the daemon.
  * No token is generated anywhere.
  */
+import { configFile, readGateConfig } from './shared.js'
+import { resolveFileLoggingConfig } from '../logger.js'
 import { PRINCIPALS_NOT_ENABLED_MESSAGE } from '../principal-store.js'
 import { LIVENESS_UNVERIFIED_MESSAGE } from './connection-state.js'
 import { readPrincipalAuditLog, printableAuditField, PRINCIPAL_LOG_DEFAULT_LIMIT, PRINCIPAL_LOG_MAX_LIMIT } from '../principal-audit-reader.js'
@@ -101,6 +103,10 @@ export async function runAgentList(options = {}, deps = {}) {
   return { ok: true, reply }
 }
 
+function quoteAuditValue(value) {
+  return typeof value === 'string' && /[\s"'=]/u.test(value) ? JSON.stringify(value) : String(value)
+}
+
 /** Read the local audit files without a daemon connection or credential-store access. */
 export async function runAgentLog(label, options = {}, deps = {}) {
   const w = deps.out || out
@@ -112,16 +118,30 @@ export async function runAgentLog(label, options = {}, deps = {}) {
     return { ok: false, reason: 'bad_args' }
   }
   let result
-  try { result = await readPrincipalAuditLog({ label, limit, logDir: deps.logDir }) } catch (error) {
+  let settings
+  try {
+    const config = (deps.readConfig || readGateConfig)(configFile())
+    settings = resolveFileLoggingConfig(config)
+    if (deps.logDir) settings.logDir = deps.logDir
+    result = await readPrincipalAuditLog({ label, limit, logDir: settings.logDir })
+  } catch (error) {
     e(`Could not read agent audit log: ${printableAuditField(error.message)}`)
     return { ok: false, reason: 'unavailable' }
   }
   if (result.skippedLines > 0) e(`Skipped ${result.skippedLines} unreadable audit lines.`)
+  if (result.records.length === 0) {
+    const folder = printableAuditField(settings.logDir)
+    const message = !settings.enabled ? `File logging is off; log folder: ${folder}.`
+      : !result.hasLogFiles ? `No log file yet in ${folder}.`
+        : label !== undefined ? `No records for ${JSON.stringify(printableAuditField(label))} in ${folder}.`
+          : `No records at all in ${folder}.`
+    if (options.json) e(message)
+    else w(message)
+  }
   if (options.json) w(JSON.stringify(result.records, null, 2))
-  else if (result.records.length === 0) w('No agent audit records.')
   else for (const record of result.records) {
     const fields = Object.entries(record).filter(([key]) => key !== 'ts' && key !== 'kind' && key !== 'label')
-    w(`${record.ts || '-'} ${record.label || '(unknown)'} ${record.kind} ${fields.map(([key, value]) => `${key}=${value}`).join(' ')}`)
+    w(`${quoteAuditValue(record.ts || '-')} ${quoteAuditValue(record.label || '(unknown)')} ${record.kind} ${fields.map(([key, value]) => `${key}=${quoteAuditValue(value)}`).join(' ')}`)
   }
   return { ok: true, ...result }
 }
@@ -224,7 +244,7 @@ export function registerAgentCommand(program) {
     })
 
   agent
-    .command('log [label]')
+    .command('log [label-or-principalId]')
     .description('Read local agent audit records, newest last (also works with the daemon stopped)')
     .option('--limit <count>', `Number of records, 1–${PRINCIPAL_LOG_MAX_LIMIT}`, String(PRINCIPAL_LOG_DEFAULT_LIMIT))
     .option('--json', 'Output machine-readable JSON')

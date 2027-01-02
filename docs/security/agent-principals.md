@@ -297,25 +297,34 @@ CLI never edits the store file, so daemon and CLI cannot race.
 |---|---|
 | `chroxy agent grant` | Always refuses with `agent principals not yet enabled`; no daemon request and no token generation |
 | `chroxy agent list [--json]` | Asks the running local daemon for principal metadata and state, without tokens or hashes |
-| `chroxy agent log [label] [--limit <count>] [--json]` | Reads the local agent audit trail without contacting the daemon. Shows the latest 50 matching records by default, newest last; `--limit` accepts 1–1000. JSON is an array; skipped-line counts go to stderr in either mode. An unknown label or absent logs succeeds with no records (a plain line, or `[]` with JSON). |
+| `chroxy agent log [label-or-principalId] [--limit <count>] [--json]` | Reads the local agent audit trail without contacting the daemon. Shows the latest 50 matching records by default, newest last; `--limit` accepts 1–1000. JSON is an array; skipped-line counts go to stderr in either mode. Empty results succeed and identify the reason and folder (stderr alongside `[]` with JSON). |
 | `chroxy agent revoke <label-or-principalId>` | Revokes through the daemon and closes the selected connections |
 | `chroxy agent disable --all` / `--label <label>` | Persists the selected kill state through the daemon and closes its connections |
 | `chroxy agent enable --all` / `--label <label>` | Explicitly re-enables through the daemon after a successful audit attempt |
 
 Only observe has owner approval; the proposed tiers below remain disabled.
 
-**Folder scope.** A cwd-root grant covers a session's current working folder or,
-for a Chroxy-managed isolated worktree, its recorded `worktreeRepoDir`. The latter
-is used only with the session's `worktreePath` binding, which is already persisted
-and validated on restore; no new state field is needed. A hand-made worktree
-outside a granted root has no recorded Chroxy origin and does not match. Old state
-without an origin still loads and can match by cwd or an explicit session id.
-Both candidates and grant roots use native filesystem realpaths (including links
-and `..`) and separator-boundary containment. Missing, moved or deleted project
-folders do not supply a match. Only the entry's recorded origin binding is cached
-in a WeakMap; filesystem resolution and existence are rechecked on access, so
-recorded frames require no Git lookup or directory scan. Roster selection,
-snapshots, subscription delivery and journal coverage use the same access helper.
+**Folder scope.** A cwd-root grant covers a session's current working folder or
+its checked Chroxy worktree origin. Creation saves the resolved `worktreeRepoDir`.
+The saved origin must already be an absolute realpath: old saved origins containing
+links or dot segments do not match; cwd and explicit session-id grants still work.
+The saved worktree must be the session's own per-session Chroxy path and cwd. Its
+`.git` file must name a Git directory whose `gitdir` points back to that `.git` and
+whose `commondir` resolves to the same common Git directory as the first `.git`
+found walking upward from the origin. That first `.git` may be a directory or a
+linked-worktree file checked through the same back-link. Missing, unreadable,
+nonregular, linked or oversized metadata files, or any different link, give no
+origin match. Metadata uses bounded small-file reads; no Git process is spawned.
+An empty folder or another repository placed at a moved project's old path does
+not match. Moving the original project back restores its match. A manual worktree
+without the saved Chroxy binding does not gain an origin match, even at the expected
+path. The checked origin must be inside a granted root under the same native
+realpath and separator-boundary rule as cwd.
+Each recorded event, roster selection or coverage evaluation resolves each
+session's folders and Git link once and each distinct root once, sharing results
+with every agent checked in that pass. Nothing survives the pass; the next event
+rechecks the filesystem. Snapshots, subscription delivery and journal coverage use
+the same access helper.
 
 ## 4. Authority Tiers and Dispatch
 
@@ -1206,12 +1215,21 @@ the content record). Effect descriptors that carry input text store its hash and
 Request-refusal records omit bodies. Repeated identical rejections within a minute
 collapse into one counter line.
 
-**Local log reader.** `chroxy agent log [label]` reads only the dedicated
-`<config dir>/logs/chroxy-audit.log` and its four numbered rotations, in append
-order (oldest rotation first). `CHROXY_CONFIG_DIR` is resolved at invocation.
+**Local log reader.** `chroxy agent log [label-or-principalId]` reads only the dedicated
+`chroxy-audit.log` and its four numbered rotations, in append order (oldest first).
+It shares the daemon's folder lookup: config `logDir`, then `CHROXY_LOG_DIR`, then `<config dir>/logs`.
+`CHROXY_CONFIG_DIR` is resolved at invocation. Empty results identify no log file
+yet, file logging off (`CHROXY_NO_FILE_LOGGING=1`), no records for the selector, or
+no records at all, and name the folder. These cases exit 0; JSON remains an array
+and sends the explanation to stderr. A selector accepts a label or a principal id.
+A reused label selects both sign-ins; each line includes its principal id.
+Global disable/enable and overflow records display as "(all agents)" and also
+appear when filtering for one agent. Plain output quotes values containing spaces,
+quotes or `=`.
 It accepts the logger's plain and JSON formats, selects `agent-audit` records,
 and projects only the audit writer's metadata fields. It strips terminal escapes,
-control and Unicode formatting characters from printed fields. Unrelated audit
+control and Unicode formatting characters, including U+2028/U+2029, from printed
+fields, and clips each string to 256 characters. Unrelated audit
 components are ignored; damaged or oversized lines are counted and skipped.
 The reader holds a ring of at most `--limit` projected records, a 64 KiB read
 buffer and at most 128 KiB per input line. Before scanning it pins the retained

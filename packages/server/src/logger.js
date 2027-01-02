@@ -26,6 +26,14 @@ import { configPath } from './config-dir.js'
 function defaultLogDir() {
   return configPath('logs')
 }
+/** Daemon and offline readers share the same per-invocation logging settings. */
+export function resolveFileLoggingConfig(config = {}, env = process.env) {
+  return {
+    enabled: env.CHROXY_NO_FILE_LOGGING !== '1',
+    level: config.logLevel || env.CHROXY_LOG_LEVEL || 'info',
+    logDir: config.logDir || env.CHROXY_LOG_DIR || defaultLogDir(),
+  }
+}
 const MAX_LOG_SIZE = 5 * 1024 * 1024  // 5MB
 const MAX_LOG_FILES = 3
 const ROTATION_CHECK_INTERVAL = 100  // check every N writes

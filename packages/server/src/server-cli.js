@@ -38,7 +38,7 @@ import { hostname, homedir } from 'os'
 import { readFileSync } from 'fs'
 import { fileURLToPath } from 'url'
 import { dirname, join, relative, sep } from 'path'
-import { createLogger, setJsonMode, initFileLogging, setConsoleQuiet } from './logger.js'
+import { createLogger, setJsonMode, initFileLogging, setConsoleQuiet, resolveFileLoggingConfig } from './logger.js'
 import { configDir, configPath } from './config-dir.js'
 import { readDefaultPermissionMode } from './session-permission-default.js'
 import { defaultCwdAdvisory } from './handler-utils.js'
@@ -754,11 +754,8 @@ export function createDaemonSessionManager(config, sessionManagerOptions) {
 }
 
 export function initFileLoggingFromConfig(config = {}) {
-  if (process.env.CHROXY_NO_FILE_LOGGING === '1') {
-    return { enabled: false, level: 'info', logDir: null }
-  }
-  const level = config.logLevel || process.env.CHROXY_LOG_LEVEL || 'info'
-  const logDir = config.logDir || process.env.CHROXY_LOG_DIR || null
+  const { enabled, level, logDir } = resolveFileLoggingConfig(config)
+  if (!enabled) return { enabled: false, level: 'info', logDir: null }
   try {
     initFileLogging({ level, ...(logDir ? { logDir } : {}) })
     return { enabled: true, level, logDir }
