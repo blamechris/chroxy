@@ -83,6 +83,19 @@ describe('token onPersist callback (#7055)', () => {
     })
   }
 
+  for (const token of [undefined, '', null, 'old-token']) {
+    it(`file removal reports whether a non-empty token was removed (${JSON.stringify(token)})`, () => {
+      writeFileSync(configFile, JSON.stringify({ apiToken: token, port: 8765 }))
+      assert.equal(persistTokenToConfigFile(configFile, undefined), token === 'old-token')
+      assert.deepEqual(JSON.parse(readFileSync(configFile)), { port: 8765 })
+    })
+  }
+
+  it('file replacement does not report a token removal', () => {
+    assert.equal(persistTokenToConfigFile(configFile, 'new-token'), false)
+    assert.equal(JSON.parse(readFileSync(configFile)).apiToken, 'new-token')
+  })
+
   it('durable removal rewrites an existing token-free file and reports unconfirmed durability', () => {
     writeFileSync(configFile, JSON.stringify({ port: 8765 }))
     const writes = []
@@ -102,7 +115,7 @@ describe('token onPersist callback (#7055)', () => {
 
   it('durable removal leaves a missing file absent', () => {
     rmSync(configFile)
-    persistTokenToConfigFile(configFile, undefined, { durable: true, _write: () => assert.fail('unexpected creation') })
+    assert.equal(persistTokenToConfigFile(configFile, undefined, { durable: true, _write: () => assert.fail('unexpected creation') }), false)
     assert.equal(existsSync(configFile), false)
   })
 

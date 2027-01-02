@@ -257,9 +257,9 @@ export class Supervisor extends EventEmitter {
     if (!this._childHasRun || !explicit) return explicit
     const before = this._savedTokenAtStart
     const saved = this._readSavedToken()
-    if (saved.replacedTokenHashes?.includes(hashApiToken(explicit))) {
+    const explicitHash = hashApiToken(explicit)
+    if (saved.replacedTokenHashes?.includes(explicitHash) && !before.replacedTokenHashes?.includes(explicitHash)) {
       this._explicitApiToken = null
-      this._tokenExplicit = false
       return null
     }
     const unreadable = (status) => status === 'error' || status === 'unavailable'

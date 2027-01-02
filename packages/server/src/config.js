@@ -1847,7 +1847,8 @@ export function mergeConfig({ fileConfig = {}, configFilePath = configPath('conf
         const envValue = parseEnvValue(key, process.env[envKey])
         if (key === 'apiToken' && envValue && fileConfig.apiToken &&
             replacedHashes.includes(hashApiToken(envValue))) {
-          log.warn('Using the saved token; update or remove API_TOKEN.')
+          log.warn('Using the token saved in config.json instead of the earlier one given at startup.' +
+            (process.env.CHROXY_DAEMON === '1' ? '' : ' Update or remove API_TOKEN.'))
           setValue(key, fileConfig.apiToken, 'saved token')
           continue
         }

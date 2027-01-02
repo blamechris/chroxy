@@ -117,22 +117,22 @@ const SERVER_VERSION = packageJson.version
  *
  * @param {string} configFile
  * @param {string|undefined} newToken - undefined removes the file token
- * @param {{ durable?: boolean, _write?: Function, replacedToken?: string }} [opts]
+ * @param {{ durable?: boolean, _write?: Function, replacedTokens?: string[] }} [opts]
  */
-export function persistTokenToConfigFile(configFile, newToken, { durable = false, _write = writeFileRestricted, replacedToken } = {}) {
+export function persistTokenToConfigFile(configFile, newToken, { durable = false, _write = writeFileRestricted, replacedTokens } = {}) {
   let raw
   try { raw = readFileSync(configFile, 'utf-8') } catch (err) {
     if (err?.code !== 'ENOENT') throw err
-    if (newToken === undefined) return
+    if (newToken === undefined) return false
     raw = '{}'
   }
   const cfg = JSON.parse(raw)
-  const hadToken = Object.hasOwn(cfg, 'apiToken')
-  if (!durable && newToken === undefined && !hadToken && !Object.hasOwn(cfg, 'replacedTokenHashes')) return false
+  const hadToken = typeof cfg.apiToken === 'string' && cfg.apiToken.length > 0
+  if (!durable && newToken === undefined && !Object.hasOwn(cfg, 'apiToken') && !Object.hasOwn(cfg, 'replacedTokenHashes')) return false
   const hashes = normalizeReplacedTokenHashes(cfg.replacedTokenHashes)
   delete cfg.replacedTokenHashes
-  if (newToken !== undefined && replacedToken !== undefined) {
-    for (const token of [cfg.apiToken, replacedToken]) {
+  if (newToken !== undefined && replacedTokens !== undefined) {
+    for (const token of [cfg.apiToken, ...replacedTokens]) {
       if (typeof token === 'string' && token && token !== newToken) hashes.push(hashApiToken(token))
     }
     const nextHashes = [...new Set(hashes)].filter(hash => hash !== hashApiToken(newToken))
@@ -148,7 +148,7 @@ export function persistTokenToConfigFile(configFile, newToken, { durable = false
       `token written but its directory entry could not be fsynced (${outcome.durabilityUnconfirmed})`,
     )
   }
-  return hadToken
+  return newToken === undefined && hadToken
 }
 
 /**
@@ -184,8 +184,9 @@ export function buildTokenPersistCallback({
   _getToken = getToken,
   _write = writeFileRestricted,
 } = {}) {
+  const replacedTokens = new Set()
   return (newToken, { reason } = {}) => {
-    const replacedToken = currentToken
+    if (currentToken) replacedTokens.add(currentToken)
     currentToken = newToken
     if (process.env.CHROXY_SUPERVISED === '1' && process.send) {
       const report = err => logger.error(`Failed to notify supervisor of token replacement: ${err?.message || err}`)
@@ -194,7 +195,7 @@ export function buildTokenPersistCallback({
       } catch (err) { report(err) }
     }
     if (reason === 'revoke' && tokenExplicit) {
-      logger.warn('This token was set by API_TOKEN, a command-line option or another config file. Update that setting too.')
+      logger.warn('This server was started with a token from API_TOKEN, a command-line option or another config file. Update it there too, or a later start may use it again.')
     }
     // #6927 — a 'revoke' is the operator panic button (a compromised primary
     // token killed NOW). Persist it DURABLY so a power loss within the OS
@@ -204,9 +205,12 @@ export function buildTokenPersistCallback({
     // stays non-durable. Only the file fallback is fsync-controllable here; the
     // keychain path's durability is the OS keychain's responsibility.
     const durable = reason === 'revoke'
-    const persistToFile = () => persistTokenToConfigFile(configFile, newToken, {
-      durable, _write, replacedToken: replacedToken ?? '',
-    })
+    const persistToFile = () => {
+      persistTokenToConfigFile(configFile, newToken, {
+        durable, _write, replacedTokens: [...replacedTokens],
+      })
+      replacedTokens.clear()
+    }
     try {
       if (_isKeychainAvailable()) {
         try {
@@ -219,6 +223,7 @@ export function buildTokenPersistCallback({
         }
         // The file token and its replacement list are removed together.
         persistTokenToConfigFile(configFile, undefined, { durable, _write })
+        replacedTokens.clear()
       } else {
         persistToFile()
       }

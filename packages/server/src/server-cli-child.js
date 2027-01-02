@@ -41,6 +41,8 @@ export function loadChildConfig(path = configFile()) {
   const config = mergeConfig({
     fileConfig,
     configFilePath: path,
+    // An explicit forwarded token has already been chosen by the supervisor.
+    cliOverrides: process.env.CHROXY_TOKEN_EXPLICIT === '1' ? { apiToken: process.env.API_TOKEN } : {},
     defaults: {
       port: 8765,
       noAuth: false,
