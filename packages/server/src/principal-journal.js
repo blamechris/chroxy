@@ -543,13 +543,13 @@ export class PrincipalJournal {
     try {
       this._observeTime(this._now())
       if (this._closed || typeof message?.sessionId !== 'string' || message.sessionId.length === 0) return
-      if (this._enabled() !== true) return
       const sessionId = message.sessionId
+      if (this._enabled() !== true) return this._skipFrame(message)
       if (this._live(sessionId) !== true) return
       const readers = this._coverage?.(sessionId)
-      if (readers?.size === 0) return
+      if (readers?.size === 0) return this._skipFrame(message)
       const state = this._state(sessionId, readers) // one coverage decision per frame
-      if (state.dead) return // never classify or append after an unconfirmed boundary
+      if (state.dead) return this._skipFrame(message) // never classify or append after an unconfirmed boundary
       const streamKey = JSON.stringify([sessionId, message.messageId])
       let coverageEpoch
       let streamStartedAt
@@ -586,8 +586,17 @@ export class PrincipalJournal {
       if (type === 'tool_result') floor.onToolResult(message.toolUseId)
       else if (type === 'result' || type === 'agent_idle') floor.onTurnEnd()
     } catch (err) {
+      this._skipFrame(message)
       log.warn(`Principal journal could not record a ${String(message?.type).slice(0, 40)} frame: ${err?.message || err}`)
     }
+  }
+
+  /** A frame the tracker did not see leaves later verdicts unknown until the turn ends. */
+  _skipFrame(message) {
+    const floor = this._floors.get(message?.sessionId)
+    if (!floor) return
+    if (message.type === 'result' || message.type === 'agent_idle') floor.onTurnEnd()
+    else floor.latched = true
   }
 
   _floorFor(sessionId) {
@@ -855,8 +864,6 @@ export class PrincipalJournal {
       if (next[id] !== old) changed = true
     }
     if (changed) {
-      const continuing = Object.entries(next).some(([id, reader]) => reader === state.readers[id])
-      if (!continuing) this._floorFor(state.sessionId).latched = true
       state.readers = next
       state.coverageEpoch++
       // Streams retain their starting epoch; continuing readers keep their in-flight text.
@@ -901,6 +908,8 @@ export class PrincipalJournal {
     this._incarnations.set(sessionId, n)
     while (this._incarnations.size > 4096) this._incarnations.delete(this._incarnations.keys().next().value)
     this.removeSession(sessionId)
+    // A session seen from its start has no unknown verdicts.
+    this._floors.set(sessionId, new FloorTracker())
     return n
   }
 

@@ -514,8 +514,10 @@ it('coverage timer re-arms after the first expiry to remove the next journal', a
   say(f.journal)
   say(f.journal, 'two', 'sess-2')
   f.clock.advance(100)
+  const armed = scheduled.length
   scheduled.at(-1).fn()
   await settle(f.journal)
+  assert.ok(scheduled.length > armed)
   assert.equal(f.journal._sessions.has('sess-1'), false)
   assert.equal(f.journal._sessions.has('sess-2'), true)
   assert.equal(scheduled.at(-1).delay, 100)
@@ -622,4 +624,100 @@ it('a queued coverage callback does not advance work after close', async () => {
   f.journal.close()
   callbacks[0].fn()
   assert.equal(advanced, 0)
+})
+
+function toolResults(journal, principalId = 'pr-1') {
+  return journal.readFrom('sess-1', 0, 100, undefined, principalId).events.filter((e) => e.type === 'tool_result')
+}
+const frame = (journal, type, data = {}) => journal.record({ type, sessionId: 'sess-1', ...data })
+function turnWithSkippedRequest(f, { skip, resume }) {
+  frame(f.journal, 'agent_idle')
+  frame(f.journal, 'tool_start', { toolUseId: 'call', tool: 'Bash' })
+  skip()
+  frame(f.journal, 'permission_request', { toolUseId: 'call', tool: 'Bash', floored: true })
+  resume()
+  frame(f.journal, 'tool_result', { toolUseId: 'call', result: 'first result' })
+  assert.equal(toolResults(f.journal).some((e) => e.data.result === 'first result'), false)
+  frame(f.journal, 'agent_idle')
+  frame(f.journal, 'tool_start', { toolUseId: 'next', tool: 'Read' })
+  frame(f.journal, 'tool_result', { toolUseId: 'next', result: 'next result' })
+  assert.equal(toolResults(f.journal).at(-1).data.result, 'next result')
+}
+
+it('a request skipped while a write is unconfirmed leaves that turn\'s results withheld', () => {
+  const f = fixture()
+  turnWithSkippedRequest(f, {
+    skip: () => { f.journal._kill(f.journal._sessions.get('sess-1')) },
+    resume: () => { f.clock.advance(5000) },
+  })
+})
+
+it('a request skipped while coverage is briefly absent leaves that turn\'s results withheld', () => {
+  const f = fixture()
+  let covered = true
+  const coverage = f.journal._coverage
+  f.journal._coverage = (id) => covered ? coverage(id) : new Map()
+  turnWithSkippedRequest(f, { skip: () => { covered = false }, resume: () => { covered = true } })
+})
+
+it('a request skipped while recording is off leaves that turn\'s results withheld', () => {
+  const f = fixture()
+  let on = true
+  f.journal._enabled = () => on
+  turnWithSkippedRequest(f, { skip: () => { on = false }, resume: () => { on = true } })
+})
+
+it('a turn that ends while frames are skipped clears the tracker', () => {
+  const f = fixture()
+  frame(f.journal, 'agent_idle')
+  f.journal._kill(f.journal._sessions.get('sess-1'))
+  frame(f.journal, 'permission_request', { toolUseId: 'call', tool: 'Bash', floored: true })
+  frame(f.journal, 'result')
+  f.clock.advance(5000)
+  frame(f.journal, 'tool_start', { toolUseId: 'next', tool: 'Read' })
+  frame(f.journal, 'tool_result', { toolUseId: 'next', result: 'next result' })
+  assert.equal(toolResults(f.journal).at(-1).data.result, 'next result')
+})
+
+it('a session recorded from its start shows its first turn', () => {
+  const f = fixture()
+  f.journal.beginIncarnation('sess-1')
+  frame(f.journal, 'tool_start', { toolUseId: 'call', tool: 'Read' })
+  frame(f.journal, 'tool_result', { toolUseId: 'call', result: 'first result' })
+  assert.equal(toolResults(f.journal)[0].data.result, 'first result')
+})
+
+it('a session whose first frames were skipped withholds that turn', () => {
+  const f = fixture()
+  f.sw.disable({ all: true })
+  f.journal.beginIncarnation('sess-1')
+  frame(f.journal, 'permission_request', { toolUseId: 'call', tool: 'Bash', floored: true })
+  f.sw.enable({ all: true })
+  frame(f.journal, 'tool_start', { toolUseId: 'call', tool: 'Bash' })
+  frame(f.journal, 'tool_result', { toolUseId: 'call', result: 'first result' })
+  assert.equal(toolResults(f.journal).some((e) => e.data.result === 'first result'), false)
+})
+
+it('a reader joining mid-turn leaves a continuing reader\'s results visible', async () => {
+  const f = fixture()
+  frame(f.journal, 'agent_idle')
+  frame(f.journal, 'tool_start', { toolUseId: 'call', tool: 'Read' })
+  insertPrincipal(f.store, { principalId: 'pr-2', label: 'joined', scope: 'observe' })
+  await settle(f.journal)
+  frame(f.journal, 'tool_result', { toolUseId: 'call', result: 'same turn' })
+  assert.equal(toolResults(f.journal)[0].data.result, 'same turn')
+})
+
+it('close removes an uncovered journal it has not loaded', () => {
+  const f = fixture({ grants: 2 })
+  say(f.journal)
+  f.journal.close()
+  assert.ok(fs.readdirSync(f.journal._dir).length > 0)
+  const journal = new PrincipalJournal({ dir: f.journal._dir, now: f.clock.now })
+  let covered = true
+  journal.setCoverage(() => covered ? new Map([['pr-1', { key: 'a'.repeat(64), since: 0 }]]) : new Map())
+  assert.ok(fs.readdirSync(f.journal._dir).length > 0)
+  covered = false
+  journal.close()
+  assert.deepEqual(fs.readdirSync(f.journal._dir), [])
 })
