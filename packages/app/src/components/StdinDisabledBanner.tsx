@@ -7,21 +7,16 @@
  * session, persists it across restarts, and surfaces it via `session_list`
  * so reconnecting clients can render this banner without waiting for a fresh
  * `error{code:'stdin_disabled'}` event (which only fires once on the original
- * process). Restarting the session is the only recovery path — tapping
- * "Restart" invokes the parent's `onRestart` handler which creates a fresh
- * replacement session (same cwd / name / provider / worktree) and then
- * destroys the broken one (create-first ordering avoids the server's
- * "Cannot destroy the last session" rejection when the wedged session is
- * the only one open). No confirm dialog — the destruction is implicit in
- * "restart".
- *
- * Mirrors `packages/dashboard/src/components/StdinDisabledBanner.tsx` for
- * the React Native mobile app.
+ * process). The action requests a new session using the original's options.
+ * Closing the original is a separate user action.
  */
 import React from 'react';
 import { View, Text, TouchableOpacity, StyleSheet } from 'react-native';
 import { COLORS } from '../constants/colors';
 import { Icon } from './Icon';
+
+const message = 'Input forwarding lost. Starting a new session leaves this one open.';
+const actionLabel = 'Start new session';
 
 export interface StdinDisabledBannerProps {
   visible: boolean;
@@ -46,23 +41,21 @@ export function StdinDisabledBanner({
       style={styles.container}
       accessibilityRole="alert"
       accessibilityLiveRegion="polite"
-      accessibilityLabel="Stdin forwarding lost — restart this session to continue"
+      accessibilityLabel={message}
       testID="stdin-disabled-banner"
     >
       <View style={styles.content}>
         <Icon name="alertCircle" size={16} color={COLORS.accentOrange} />
-        <Text style={styles.text} numberOfLines={2}>
-          Stdin forwarding lost — restart this session to continue.
-        </Text>
+        <Text style={styles.text}>{message}</Text>
       </View>
       <TouchableOpacity
         style={styles.restartButton}
         onPress={() => onRestart(sessionId)}
         accessibilityRole="button"
-        accessibilityLabel="Restart session"
+        accessibilityLabel={actionLabel}
         testID="stdin-disabled-restart-button"
       >
-        <Text style={styles.restartText}>Restart</Text>
+        <Text style={styles.restartText}>{actionLabel}</Text>
       </TouchableOpacity>
     </View>
   );

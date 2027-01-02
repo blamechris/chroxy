@@ -819,24 +819,12 @@ export function SessionScreen() {
     }
   }, []);
 
-  // #3595: dedicated restart handler for the StdinDisabledBanner. Creates a
-  // replacement session FIRST and then destroys the broken one so the swap
-  // never leaves the user with zero sessions. The server's `destroy_session`
-  // handler rejects "Cannot destroy the last session" (see
-  // `packages/server/src/handlers/session-handlers.js`), so a destroy-first
-  // ordering would fail in the common case where the wedged session is the
-  // only one open. Creating first also avoids an intermediate
-  // `session_switched` away from the restarted session when the active
-  // session is destroyed. No confirm dialog — destruction is implicit in
-  // "restart" and any in-flight Claude work was already wedged behind the
-  // broken stdin pipe.
+  // createSession only reports whether the request was sent. Leave the
+  // original open for the user to review and close explicitly.
   const handleRestartStdinSession = useCallback((sessionId: string) => {
     const session = sessions.find((s) => s.sessionId === sessionId);
     if (!session) return;
-    // #3599: forward model + permissionMode so the recreated session
-    // preserves any non-default values the user had switched to on the
-    // broken session. Mirrors the dashboard's handleRestartSession (#3593).
-    createSession({
+    const sent = createSession({
       name: session.name,
       cwd: session.cwd || undefined,
       worktree: session.worktree,
@@ -844,8 +832,13 @@ export function SessionScreen() {
       model: session.model || undefined,
       permissionMode: session.permissionMode || undefined,
     });
-    destroySession(sessionId);
-  }, [sessions, destroySession, createSession]);
+    if (sent === false) {
+      Alert.alert(
+        'New session request not sent',
+        'Your original session was left open. Check your connection and try again.',
+      );
+    }
+  }, [sessions, createSession]);
 
   // Multi-select state
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
