@@ -29,7 +29,7 @@ describe('Sidebar dot animations (#1675)', () => {
   })
 
   test('stale dot is static warning color', () => {
-    expect(componentsCss).toMatch(/sidebar-session-dot\.status-stale\s*\{[^}]*background:\s*var\(--warning-fg/)
+    expect(componentsCss).toMatch(/sidebar-session-dot\.status-stale\s*\{[^}]*background:\s*var\(--warning-indicator,\s*var\(--warning-fg/)
     expect(componentsCss).not.toMatch(/sidebar-session-dot\.status-stale\s*\{[^}]*animation:/)
   })
 

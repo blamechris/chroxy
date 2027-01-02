@@ -341,7 +341,9 @@ const lightTheme: ThemeDefinition = {
     'status-restarting': '#d97706',
 
     // Warning + banner tokens
-    'warning-fg': '#d97706',
+    // Keep the original indicator hue while darkening text on tinted surfaces.
+    'warning-indicator': '#d97706',
+    'warning-fg': '#92400e',
     'warning-bg-subtle': '#d9770618',
     'banner-border-subtle': '#cbd5e1',
 
@@ -452,8 +454,9 @@ const solarizedTheme: ThemeDefinition = {
     'status-connecting': '#b58900',
     'status-restarting': '#b58900',
 
-    // Warning + banner tokens (Solarized yellow #b58900)
-    'warning-fg': '#b58900',
+    // Retain Solarized yellow for indicators and tint, brighten warning text.
+    'warning-indicator': '#b58900',
+    'warning-fg': '#dbae12',
     'warning-bg-subtle': '#b5890022',
     'banner-border-subtle': '#073642',
 
@@ -565,7 +568,8 @@ const monokaiTheme: ThemeDefinition = {
     'status-restarting': '#fd971f',
 
     // Warning + banner tokens (Monokai orange)
-    'warning-fg': '#fd971f',
+    'warning-indicator': '#fd971f',
+    'warning-fg': '#ffa32c',
     'warning-bg-subtle': '#fd971f22',
     'banner-border-subtle': '#3e3d32',
 
@@ -677,7 +681,8 @@ const nordTheme: ThemeDefinition = {
     'status-restarting': '#ebcb8b',
 
     // Warning + banner tokens (Nord nord13 yellow #ebcb8b)
-    'warning-fg': '#ebcb8b',
+    'warning-indicator': '#ebcb8b',
+    'warning-fg': '#efcf90',
     'warning-bg-subtle': '#ebcb8b22',
     'banner-border-subtle': '#3b4252',
 

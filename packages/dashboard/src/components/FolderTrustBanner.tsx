@@ -291,7 +291,7 @@ export function FolderTrustBanner({ entry, pending = false, error = null, onTrus
             Stop trusting
           </button>
         )}
-        {applies && <span className="folder-trust-chip-note" data-testid="folder-trust-applies" style={{ fontSize: '0.8em', opacity: 0.75 }}>{applies}</span>}
+        {applies && <span className="folder-trust-chip-note" data-testid="folder-trust-applies" style={{ fontSize: '0.8em', opacity: 0.85 }}>{applies}</span>}
         {notice && <span className="folder-trust-chip-note" data-testid="folder-trust-notice" style={{ whiteSpace: 'pre-line' }}>{notice}</span>}
         {error && <span data-testid="folder-trust-error" role="alert" className="folder-trust-chip-note">{error}</span>}
       </div>
