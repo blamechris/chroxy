@@ -2283,7 +2283,8 @@ export class SessionManager extends EventEmitter {
         // here but fails on disk, so the provider would get a dead cwd.
         worktreePath = expectedWorktreeDir
         worktreeRepoDir = restoreWorktreeRepoDir || null
-        worktreeOrigin = restoreWorktreeOrigin || null
+        // A rebuilt worktree links to whatever repository is there now, so the saved origin no longer applies.
+        worktreeOrigin = missingRestoreWorktree ? null : restoreWorktreeOrigin || null
         resolvedCwd = expectedWorktreeDir
       } else {
         if (missingRestoreWorktree) {

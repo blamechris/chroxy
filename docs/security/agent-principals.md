@@ -322,7 +322,8 @@ origin directory symlink), or any different common directory, give no
 origin match. Metadata uses bounded small-file reads; no Git process is spawned.
 The saved session state itself is trusted: only the owner can write it.
 An empty folder or another repository placed at a moved project's old path does
-not match. Moving the original project back restores its match. A manual worktree
+not match. Moving the original project back restores its match. A missing
+worktree that Chroxy rebuilds on restore no longer matches by folder. A manual worktree
 without the saved Chroxy binding does not gain an origin match, even at the expected
 path. The checked origin must be inside a granted root under the same native
 realpath and separator-boundary rule as cwd.
