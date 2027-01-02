@@ -76,6 +76,7 @@ import {
   type ChromeItemPart,
   type ChromeItemSpec,
 } from '../utils/sessionChromeNotices';
+import { sessionDeleteWarning } from '../utils/sessionDeleteWarning';
 import { nonDefaultPermissionModeLabel } from '../utils/permissionModeLabel';
 import { SessionOverview } from '../components/SessionOverview';
 import { useNavigation } from '@react-navigation/native';
@@ -1758,7 +1759,7 @@ export function SessionScreen() {
                 }
                 Alert.alert(
                   'Delete Crashed Session',
-                  'This session has crashed. Delete it?',
+                  'This session has crashed. Delete it?' + sessionDeleteWarning(activeSession?.worktree),
                   [
                     { text: 'Cancel', style: 'cancel' },
                     {

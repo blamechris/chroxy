@@ -21,6 +21,7 @@ import type { ConnectionState, SessionHealth, SessionState, SessionNotification 
 import { Icon, type IconName } from './Icon';
 import { COLORS } from '../constants/colors';
 import { isSessionBusy } from '../utils/sessionBusy';
+import { sessionDeleteWarning } from '../utils/sessionDeleteWarning';
 import { countLivePermissionPrompts } from '../utils/pendingPermissions';
 
 // -- Status classification --
@@ -471,7 +472,8 @@ export function SessionOverview({ onClose, actions }: SessionOverviewProps) {
       text: 'Delete',
       style: 'destructive',
       onPress: () => {
-        Alert.alert('Delete Session', `Delete "${name}"?`, [
+        const session = useConnectionStore.getState().sessions.find((s) => s.sessionId === sessionId);
+        Alert.alert('Delete Session', `Delete "${name}"?` + sessionDeleteWarning(session?.worktree), [
           { text: 'Cancel', style: 'cancel' },
           { text: 'Delete', style: 'destructive', onPress: () => destroySession(sessionId) },
         ]);

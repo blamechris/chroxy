@@ -8,7 +8,7 @@
  */
 import React from 'react';
 import renderer, { act, type ReactTestRenderer } from 'react-test-renderer';
-import { TouchableOpacity, Platform, AccessibilityInfo } from 'react-native';
+import { Alert, TouchableOpacity, Platform, AccessibilityInfo } from 'react-native';
 import { getRenderCount, resetRenderCounts } from '@chroxy/store-core';
 
 jest.mock('../../store/connection', () => {
@@ -89,6 +89,40 @@ afterEach(() => {
     for (const t of mounted.splice(0)) t.unmount();
   });
   jest.useRealTimers();
+});
+
+it.each([true, false])('warns only for the selected card’s own working folder (worktree=%s)', (worktree) => {
+  const destroySession = jest.fn();
+  seed({
+    sessions: [
+      { ...sess('a', 'Alpha', 1), worktree: !worktree },
+      { ...sess('b', 'Beta', 2), worktree },
+    ],
+    destroySession,
+  });
+  const tree = mount();
+  const beta = tree.root.findAllByType(TouchableOpacity)
+    .find((t) => String(t.props.accessibilityLabel ?? '').startsWith('Session Beta,'))!;
+  const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => {});
+  try {
+    act(() => { beta.props.onLongPress(); });
+    const menu = alert.mock.calls[0]![2]!;
+    act(() => { menu.find(button => button.text === 'Delete')!.onPress!(); });
+    const [title, message, buttons] = alert.mock.calls[1]!;
+    expect(title).toBe('Delete Session');
+    expect(message).toBe('Delete "Beta"?' + (worktree
+      ? '\n\nOn older servers, deleting this session can remove its working folder, including saved files. Before deleting, copy any files you want to keep to a location outside that folder.'
+      : ''));
+    const cancel = buttons!.find(button => button.text === 'Cancel')!;
+    expect(cancel.style).toBe('cancel');
+    act(() => { cancel.onPress?.(); });
+    expect(destroySession).not.toHaveBeenCalled();
+    act(() => { buttons!.find(button => button.text === 'Delete')!.onPress!(); });
+    expect(destroySession.mock.calls).toEqual([['b']]);
+    expect(switchSession).not.toHaveBeenCalled();
+  } finally {
+    alert.mockRestore();
+  }
 });
 
 describe('SessionOverview order is stable while open (#9926)', () => {
