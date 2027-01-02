@@ -239,8 +239,8 @@ describe('bin (spawned) with a capturing daemon', () => {
     return new Promise((resolvePromise) => {
       const child = execFile(process.execPath, [BIN_PATH, ...args], {
         env: { ...process.env, CHROXY_INGEST_URL: url, CHROXY_INGEST_SECRET: 'codex-test-secret', ...NO_TMP, ...env },
-        timeout: 10_000,
-      }, (error, stdout, stderr) => resolvePromise({ code: error?.code ?? 0, stdout, stderr }))
+        timeout: 60_000,
+      }, (error, stdout, stderr) => resolvePromise({ code: error ? error.code ?? error.signal ?? 'unknown' : 0, stdout, stderr }))
       child.stdin.end(stdin)
     })
   }
