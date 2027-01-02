@@ -139,12 +139,25 @@ for (const character of ['\n', '\u001b', '\u200b', '\u202e', '\u2066', '\u2028',
     assert.equal(fs.existsSync(f.tokenPath), false)
   })
 }
-for (const name of ['👩‍💻', '❤️', '🏳️‍🌈', '👩🏽‍💻', '1️⃣', 'می‌خواهم', 'پروژه‌ها', 'क्‍ष', 'ශ්‍රී ලංකා', 'my project']) it(`accepts the ordinary name ${name}`, () => {
+for (const name of ['👩‍💻', '❤️', '🏳️‍🌈', '👩🏽‍💻', '1️⃣', 'می‌خواهم', 'پروژه‌ها', 'क्‍ष', 'ශ්‍රී ලංකා', 'my project', '🏴󠁧󠁢󠁥󠁮󠁧󠁿', '\u0d28\u0d4d\u200d', '👩‍⚕️']) it(`accepts the ordinary name ${name}`, () => {
   assert.doesNotThrow(() => validatePrincipalDisplay(`/p/${name}/src`))
 })
-for (const name of ['foo\u200dbar', 'foo\u200cbar', '\u200dfoo', 'می\u200c', 'می\u200c\u200cخ', '👩\u200d', 'foo\ufe0f', '1\ufe0f', '❤\ufe0f\ufe0f', 'a\u2800b', 'foo ', ' foo', 'foo\u00a0', 'foo\u3000', 'foo\u{1d159}']) it(`refuses the look-alike name ${JSON.stringify(name)}`, () => {
+for (const name of ['project©\u200d©', 'project™\u200d™', 'project©\ufe0f', '🚀\u200d🚀', '🏴\u{e0067}', 'foo\u200dbar', 'foo\u200cbar', '\u200dfoo', 'می\u200c', 'می\u200c\u200cخ', '👩\u200d', 'foo\ufe0f', '1\ufe0f', '❤\ufe0f\ufe0f', 'a\u2800b', 'foo ', ' foo', 'foo\u00a0', 'foo\u3000', 'foo\u{1d159}']) it(`refuses the look-alike name ${JSON.stringify(name)}`, () => {
   assert.throws(() => validatePrincipalDisplay(`/p/${name}`), { code: 'INVALID_DISPLAY_CHARACTERS' })
   assert.throws(() => validatePrincipalDisplay(`/p/${name}/src`), { code: 'INVALID_DISPLAY_CHARACTERS' })
+})
+it('prints the exact token path and check command for a joined configuration path', async () => {
+  const f = fixture(), c = cliFixture(f.dir), project = tempPrincipalDir()
+  cleanups.push(project.cleanup)
+  const config = join(project.dir, 'پروژه\u200cها 👩\u200d💻')
+  fs.mkdirSync(config, { mode: 0o700 })
+  c.deps.configDir = config
+  const tokenFile = join(config, 'agents', 'codex.token')
+  c.deps.connect = async () => ({ ok: true, close() {}, request: async () => ({ ok: true, tokenFile, cwdRoots: [], expiresAt: Date.now() + 1000 }) })
+  const result = await runAgentGrant({ label: 'codex', scope: 'observe', session: ['s'] }, c.deps)
+  assert.equal(result.tokenFile, tokenFile)
+  assert.ok(c.output.includes(`Token file: ${result.tokenFile}`))
+  assert.ok(c.output.includes(`Check this sign-in: chroxy agent check --token-file '${result.tokenFile}'`))
 })
 it('names a missing Chroxy folder, not a requested one', async () => {
   const f = fixture(), c = cliFixture(f.dir)

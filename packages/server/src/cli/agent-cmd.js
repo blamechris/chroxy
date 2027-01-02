@@ -24,7 +24,7 @@ import { resolveFileLoggingConfig } from '../logger.js'
 import { LIVENESS_UNVERIFIED_MESSAGE } from './connection-state.js'
 import { readPrincipalAuditLog, printableAuditField, PRINCIPAL_LOG_DEFAULT_LIMIT, PRINCIPAL_LOG_MAX_LIMIT } from '../principal-audit-reader.js'
 import { resolvePrincipalCheckConnection } from './principal-check-connection.js'
-import { validatePrincipalDisplay } from '../principal-display.js'
+import { shownPrincipalValue, validatePrincipalDisplay } from '../principal-display.js'
 
 const out = (s) => process.stdout.write(`${s}\n`)
 const err = (s) => process.stderr.write(`${s}\n`)
@@ -200,8 +200,8 @@ export async function runAgentGrant(options = {}, deps = {}) {
     return refuse(reply.code || 'refused', reason + cleanup + later)
   }
   if (typeof reply.tokenFile !== 'string' || !Number.isFinite(reply.expiresAt) || !Array.isArray(reply.cwdRoots)) return refuse('invalid_reply', 'The server did not confirm a token file and folders. Check agent list before trying again.')
-  try { for (const root of reply.cwdRoots) validatePrincipalDisplay(root) } catch { return refuse('invalid_reply', 'The server returned folders that cannot be shown safely. Check agent list and revoke this sign-in.') }
-  const tokenFile = printableAuditField(reply.tokenFile)
+  try { for (const path of [reply.tokenFile, ...reply.cwdRoots]) validatePrincipalDisplay(path) } catch { return refuse('invalid_reply', 'The server returned paths that cannot be shown safely. Check agent list and revoke this sign-in.') }
+  const { tokenFile } = reply
   w(`Token file: ${tokenFile}`)
   w('Granted folders:')
   for (const root of reply.cwdRoots) w(`  ${root}`)
@@ -245,10 +245,10 @@ export async function runAgentCheck(options = {}, deps = {}) {
     if (options.json) w(JSON.stringify({ principal: jsonPrincipal(principal), sessions, truncated }, null, 2))
     else {
       w(`Agent sign-in: ${printableAuditField(principal.label)}\nLevel: Watch (observe)\nEnds: ${formatWhen(principal.expiresAt)}\nFolders:`)
-      for (const root of principal.constraints?.cwdRoots || []) w(`  ${printableAuditField(root)}`)
-      w(`Granted sessions: ${(principal.constraints?.sessionIds || []).map(printableAuditField).join(', ') || '(folders only)'}`)
+      for (const root of principal.constraints?.cwdRoots || []) w(`  ${shownPrincipalValue(root)}`)
+      w(`Granted sessions: ${(principal.constraints?.sessionIds || []).map(shownPrincipalValue).join(', ') || '(folders only)'}`)
       w(`Visible sessions: ${sessions.length}${truncated ? ' (more exist)' : ''}`)
-      for (const s of sessions) w(`  ${printableAuditField(s.sessionId || s.id)}${s.name ? `  ${printableAuditField(s.name)}` : ''}`)
+      for (const s of sessions) w(`  ${shownPrincipalValue(s.sessionId || s.id)}${s.name ? `  ${printableAuditField(s.name)}` : ''}`)
     }
     return { ok: true, principal, sessions, truncated }
   } catch (error) {
