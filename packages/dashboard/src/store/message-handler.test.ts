@@ -1851,6 +1851,22 @@ describe('dashboard message-handler dispatch', () => {
         expect(cb).toHaveBeenCalledExactlyOnceWith({ ok: false, code: 'TIMEOUT', message: MCP_SERVER_OP_TIMEOUT_MESSAGE })
       })
 
+      it('keeps waiting when a second older prompt follows the first', () => {
+        vi.useFakeTimers()
+        handleMessage(prompt({ requestId: 'older', input: { mcpServer: { name: 'other' } } }), ctx() as any)
+        const cb = vi.fn()
+        const onTrustPrompt = vi.fn()
+        armMcpServerOpCallback('op', { op: 'add', name: 'filesystem', sessionId: 's1' }, cb, onTrustPrompt)
+        handleMessage({ type: 'permission_resolved', sessionId: 's1', requestId: 'older', decision: 'allow' }, ctx() as any)
+        handleMessage(prompt({ requestId: 'second', input: { mcpServer: { name: 'another' } } }), ctx() as any)
+        expect(onTrustPrompt).toHaveBeenLastCalledWith('behind')
+        vi.advanceTimersByTime(MCP_SERVER_OP_TIMEOUT_MS * 2)
+        expect(cb).not.toHaveBeenCalled()
+        handleMessage({ type: 'permission_resolved', sessionId: 's1', requestId: 'second', decision: 'deny' }, ctx() as any)
+        handleMessage(prompt({ requestId: 'own' }), ctx() as any)
+        expect(onTrustPrompt).toHaveBeenLastCalledWith('asking')
+      })
+
       it('an older prompt for another tool does not hold an add', () => {
         vi.useFakeTimers()
         handleMessage(prompt({ requestId: 'older', tool: 'Bash' }), ctx() as any)

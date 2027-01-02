@@ -656,6 +656,8 @@ interface PendingMcpServerOp {
   trustDeadlines: Map<string, number>;
   /** #10407: what this add is waiting for from the user. */
   onTrustPrompt?: (wait: McpTrustWait) => void;
+  /** Started while another server's prompt was unanswered, and not asked about yet. */
+  behind: boolean;
 }
 
 const _pendingMcpServerOps = new Map<string, PendingMcpServerOp>();
@@ -701,13 +703,16 @@ function _updateMcpServerOpTrustWait(msg: Record<string, unknown>, sessionId: st
     if (pending.sessionId !== sessionId) continue;
     if (msg.type === 'permission_request' && msg.tool === 'mcp_spawn') {
       const input = msg.input as { mcpServer?: { name?: unknown } } | null;
-      if (input?.mcpServer?.name !== pending.name) continue;
+      const own = input?.mcpServer?.name === pending.name;
+      // An add that waits behind older prompts waits for each of them, until its own comes.
+      if (!own && !pending.behind) continue;
+      if (own) pending.behind = false;
       const remainingMs = typeof msg.remainingMs === 'number' && Number.isFinite(msg.remainingMs) && msg.remainingMs >= 0
         ? Math.min(msg.remainingMs, MAX_SANE_DURATION_MS)
         : MCP_TRUST_WAIT_FALLBACK_MS;
       pending.trustDeadlines.set(msg.requestId, Date.now() + remainingMs);
       _armMcpServerOpTimer(requestId);
-      pending.onTrustPrompt?.('asking');
+      pending.onTrustPrompt?.(own ? 'asking' : 'behind');
     } else if ((msg.type === 'permission_resolved' || msg.type === 'permission_expired') && pending.trustDeadlines.delete(msg.requestId)) {
       _armMcpServerOpTimer(requestId);
       if (pending.trustDeadlines.size === 0) pending.onTrustPrompt?.('answered');
@@ -759,7 +764,7 @@ export function armMcpServerOpCallback(
       if (m.tool === 'mcp_spawn') trustDeadlines.set(m.requestId!, m.expiresAt!);
     }
   }
-  _pendingMcpServerOps.set(requestId, { ...entry, callback, onTrustPrompt, trustDeadlines });
+  _pendingMcpServerOps.set(requestId, { ...entry, callback, onTrustPrompt, trustDeadlines, behind: trustDeadlines.size > 0 });
   _armMcpServerOpTimer(requestId);
   if (trustDeadlines.size > 0) onTrustPrompt?.('behind');
 }

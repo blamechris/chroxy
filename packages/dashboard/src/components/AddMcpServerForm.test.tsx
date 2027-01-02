@@ -389,7 +389,7 @@ describe('AddMcpServerForm dialog (#10407)', () => {
     fillAndSubmit();
     for (const wait of ['behind', 'asking', 'answered'] as const) {
       prompt(wait);
-      expect(opener().disabled).toBe(true);
+      expect(opener().getAttribute('aria-disabled')).toBe('true');
       fireEvent.click(opener());
       expect(screen.queryByRole('dialog')).toBeNull();
     }
@@ -420,7 +420,7 @@ describe('AddMcpServerForm dialog (#10407)', () => {
     expect(document.activeElement).toBe(screen.getByTestId('chat-box'));
     expect(screen.getByRole('alert').textContent).toBe(message);
     expect(screen.queryByTestId('add-mcp-server-waiting')).toBeNull();
-    expect(opener().disabled).toBe(false);
+    expect(opener().getAttribute('aria-disabled')).toBe('false');
   });
 
   it('the button reopens it with the values and the error, and Cancel drops both', () => {
@@ -446,6 +446,15 @@ describe('AddMcpServerForm dialog (#10407)', () => {
     fireEvent.click(opener());
     expect(document.activeElement).not.toBe(opener());
     fireEvent.keyDown(document, { key: 'Escape' });
+    expect(document.activeElement).toBe(opener());
+  });
+
+  it('hands focus back to "+ Add server" when it steps aside', () => {
+    render(<AddMcpServerForm />);
+    opener().focus();
+    fireEvent.click(opener());
+    fillAndSubmit();
+    prompt('asking');
     expect(document.activeElement).toBe(opener());
   });
 

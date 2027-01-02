@@ -13,11 +13,11 @@
   cursor: pointer;
 }
 
-.add-mcp-server-open:not(:disabled):hover {
+.add-mcp-server-open:not([aria-disabled='true']):hover {
   filter: brightness(1.15);
 }
 
-.add-mcp-server-open:disabled {
+.add-mcp-server-open[aria-disabled='true'] {
   opacity: 0.5;
   cursor: not-allowed;
 }

@@ -206,9 +206,10 @@ export function AddMcpServerForm() {
         // before submitting" without hiding the affordance.
         title={forbiddenNonPrimary ? 'Requires the primary API token — click to see why' : undefined}
         // Stays mounted behind the dialog so focus can return to it on close.
-        // Disabled while aside: the dialog would cover the prompt again.
-        disabled={aside !== null}
-        onClick={() => setOpen(true)}
+        // Off while aside: the dialog would cover the prompt again. Not
+        // `disabled`, so the closing dialog can still hand focus back here.
+        aria-disabled={aside !== null}
+        onClick={() => { if (aside === null) setOpen(true); }}
       >
         + Add server
       </button>
