@@ -153,7 +153,7 @@ export async function runAgentGrant(options = {}, deps = {}) {
   if ((deps.platform || process.platform) === 'win32') return refuse('unsupported_platform', 'Creating agent sign-ins is not supported on Windows.')
   if (options.scope !== 'observe') return refuse('scope_not_enabled', 'Only Watch (--scope observe) can be granted. Work, Message and Decline are unavailable.')
   if (typeof options.label !== 'string' || !/^[a-z0-9_-]{1,32}$/.test(options.label)) return refuse('bad_label', 'Use a label with 1 to 32 lowercase letters, digits, underscores or hyphens.')
-  const rawDays = options.days ?? 7
+  const rawDays = options.days ?? 1
   const days = /^\d+$/.test(String(rawDays)) ? Number(rawDays) : NaN
   if (!Number.isSafeInteger(days) || days < 1 || days > 7) return refuse('bad_days', 'Days must be an integer from 1 to 7.')
   const sessionIds = repeated(options.session)
@@ -421,7 +421,7 @@ export function registerAgentCommand(program) {
     .option('--scope <tier>', 'Only observe (Watch) is available')
     .option('--session <id>', 'Grant a session id; repeat for more sessions', collect, [])
     .option('--cwd <root>', 'Grant a folder; repeat for more folders', collect, [])
-    .option('--days <days>', 'Lifetime, 1 to 7 days (default 7)', '7')
+    .option('--days <days>', 'Lifetime, 1 to 7 days (default 1)', '1')
     .action(async (options) => {
       const r = await runAgentGrant(options)
       if (!r.ok) process.exitCode = 1

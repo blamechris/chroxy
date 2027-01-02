@@ -22,6 +22,7 @@ function fixture() {
   const errors = []
   const requests = []
   const deps = {
+    platform: 'linux',
     out: s => output.push(s), err: s => errors.push(s),
     configDir: config, homeDir: join(dir, 'home'),
     stdin: { isTTY: true }, stdout: { isTTY: true },
@@ -48,7 +49,7 @@ describe('Watch grant CLI', () => {
     }
     const result = await commands.runAgentGrant({ label: 'codex', scope: 'observe', cwd: [alias], session: ['s1', 's2'] }, f.deps)
     assert.equal(result.ok, true)
-    assert.deepEqual(f.requests, [{ type: 'principal_admin_grant', label: 'codex', scope: 'observe', cwdRoots: [realpathSync(f.folder)], sessionIds: ['s1', 's2'], ttlMs: 7 * 86400000 }])
+    assert.deepEqual(f.requests, [{ type: 'principal_admin_grant', label: 'codex', scope: 'observe', cwdRoots: [realpathSync(f.folder)], sessionIds: ['s1', 's2'], ttlMs: 86400000 }])
     assert.ok(f.output.some(s => s.includes('chroxy agent check --token-file')))
     assert.ok(f.output.some(s => s.includes('codex.token')))
   })
@@ -95,10 +96,10 @@ describe('Watch grant CLI', () => {
     assert.ok(p.commands[0].commands.some(c => c.name() === 'check'))
   })
 
-  it('supports a one-day session-only grant', async () => {
+  it('supports a seven-day session-only grant', async () => {
     const f = fixture()
-    assert.equal((await commands.runAgentGrant({ label: 'codex', scope: 'observe', session: ['s1'], days: '1' }, f.deps)).ok, true)
-    assert.equal(f.requests[0].ttlMs, 86400000)
+    assert.equal((await commands.runAgentGrant({ label: 'codex', scope: 'observe', session: ['s1'], days: '7' }, f.deps)).ok, true)
+    assert.equal(f.requests[0].ttlMs, 7 * 86400000)
     assert.deepEqual(f.requests[0].cwdRoots, [])
   })
 })
@@ -186,7 +187,7 @@ describe('principal token check CLI', () => {
     assert.ok(f.output.some(s => s.includes('s1')))
   })
 
-  for (const kind of ['missing', 'mode', 'malformed', 'link']) it(`refuses ${kind} token files before connecting`, async () => {
+  for (const kind of ['missing', 'mode', 'malformed', 'link']) it(`refuses ${kind} token files before connecting`, { skip: kind === 'mode' && process.platform === 'win32' && 'Windows has no file modes' }, async () => {
     const f = checkFixture()
     let path = f.tokenFile
     if (kind === 'missing') path = join(f.dir, 'missing')

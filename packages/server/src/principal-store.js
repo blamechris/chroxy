@@ -50,7 +50,7 @@ export function principalStorePath() {
 
 export const PRINCIPAL_STORE_VERSION = 1
 export { PRINCIPAL_LABEL_PATTERN }
-export const DEFAULT_PRINCIPAL_TTL_MS = 7 * 24 * 60 * 60 * 1000
+export const DEFAULT_PRINCIPAL_TTL_MS = 24 * 60 * 60 * 1000
 export const MAX_PRINCIPAL_TTL_MS = 7 * 24 * 60 * 60 * 1000
 export const PRINCIPAL_RETENTION_MS = 24 * 60 * 60 * 1000
 /** A store is a few KB; a bigger file is not ours. */

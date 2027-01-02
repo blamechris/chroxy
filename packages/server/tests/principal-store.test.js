@@ -311,8 +311,8 @@ describe('liveness: expiry and revocation', () => {
     assert.equal(store.state('pr-1'), 'expired')
   })
 
-  it('the default TTL and the maximum are both 7d', () => {
-    assert.equal(DEFAULT_PRINCIPAL_TTL_MS, 7 * 24 * 3600 * 1000)
+  it('the default TTL is 24h and the maximum is 7d', () => {
+    assert.equal(DEFAULT_PRINCIPAL_TTL_MS, 24 * 3600 * 1000)
     assert.equal(MAX_PRINCIPAL_TTL_MS, 7 * 24 * 3600 * 1000)
     const store = testPrincipalStore(fresh().path, { now: () => 1_800_000_000_000 })
     const { entry } = insertPrincipal(store)
@@ -417,7 +417,7 @@ describe('grant keeps future tiers disabled and minting belongs only to the owne
     }
     collect(SRC)
     assert.ok(files.length > 100)
-    const rel = (f) => f.slice(SRC.length + 1)
+    const rel = (f) => f.slice(SRC.length + 1).replaceAll('\\', '/')
     const seen = { allowTestInsert: new Set(), testInsert: new Set(), newStore: new Set(), createStore: new Set(), attachBrakes: new Set(), grantCalls: [], cryptoImports: {} }
     const walk = (n, file) => {
       if (!n || typeof n.type !== 'string') return

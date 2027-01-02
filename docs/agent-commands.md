@@ -5,7 +5,7 @@ The server must require sign-in and have writable file-backed activity logging.
 Creating sign-ins on Windows is unavailable.
 
 ```sh
-chroxy agent grant --label codex --scope observe --cwd /absolute/project --days 7
+chroxy agent grant --label codex --scope observe --cwd /absolute/project --days 1
 chroxy agent grant --label reviewer --scope observe --session session-id
 chroxy agent check --token-file /absolute/config/agents/codex.token
 chroxy agent check --token-file /absolute/config/agents/codex.token --port 45678 --json
@@ -16,7 +16,7 @@ Each session id must name a current session. Folders, session ids and the Chroxy
 configuration path must not contain control or invisible characters, or names that
 start or end with a space. Such input is refused before confirmation and checked
 again by the server. Non-English and emoji names work.
-`--days` is an integer from 1 to 7 and defaults to 7. Only `--scope observe` is
+`--days` is an integer from 1 to 7 and defaults to 1. Only `--scope observe` is
 available. It displays the real folder paths, sessions and end date, explains what
 can be read and its same-user limit, and asks the person to type the label. There
 is no `--yes` option. It prints the token file's path and a check command, never

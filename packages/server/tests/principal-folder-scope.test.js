@@ -122,8 +122,7 @@ describe('principal folder scope uses recorded worktree origins', () => {
     assert.equal(f.sees(), false, 'dot segments follow the link before comparing the origin')
     f.entry.worktreeOrigin = join(f.project, 'child')
     f.client.principal.constraints.cwdRoots = [`${link}/../child`]
-    // Windows removes '..' from a path before following links, so this root is the project's own child there.
-    assert.equal(f.sees(), process.platform === 'win32', 'dot segments follow the system rules before comparing the root')
+    assert.equal(f.sees(), false, 'a root with dot segments is not a native real path')
     f.entry.worktreeOrigin = f.project
     f.client.principal.constraints.cwdRoots = [`${link}/..`]
     assert.equal(f.sees(), false, 'stored roots must already be native real paths')

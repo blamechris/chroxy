@@ -1,7 +1,7 @@
 import { it, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
-import { PrincipalStore, buildPrincipalEntry, hashPrincipalToken, MAX_PRINCIPAL_TTL_MS } from '../src/principal-store.js'
+import { PrincipalStore, buildPrincipalEntry, hashPrincipalToken } from '../src/principal-store.js'
 import { tempPrincipalDir } from './helpers/principal-store-fixture.js'
 import { writeDurableFile } from '../src/durable-write.js'
 const fixtures = []
@@ -20,10 +20,10 @@ function entry(store, over = {}) {
   assert.equal(result.ok, true)
   return { ...result.entry, ...over }
 }
-it('store admits only a validated Watch entry, with seven days by default', () => {
+it('store admits only a validated Watch entry, for 24 hours by default', () => {
   const { store } = fixture()
   const e = entry(store)
-  assert.equal(e.expiresAt - e.createdAt, MAX_PRINCIPAL_TTL_MS)
+  assert.equal(e.expiresAt - e.createdAt, 24 * 60 * 60 * 1000)
   assert.equal(store.grant(e).ok, true)
   assert.equal(store.validate('synthetic-store-only-token')?.label, 'codex')
 })

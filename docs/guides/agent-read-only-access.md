@@ -11,7 +11,7 @@ chroxy agent grant --label codex --scope observe --cwd /absolute/project
 ```
 
 Replace the folder with a real project folder. Repeat `--cwd` for more folders
-or use `--session <id>` for particular sessions. The sign-in lasts seven days by
+or use `--session <id>` for particular sessions. The sign-in lasts one day by
 default; `--days 1` through `--days 7` choose its lifetime. Review the displayed
 folders, sessions and end date, then type the label to confirm. Control or invisible
 characters in folders, session ids or the Chroxy configuration path are refused
