@@ -30,7 +30,6 @@
  */
 import { mkdirSync } from 'node:fs'
 import { EventEmitter } from 'node:events'
-import { randomUUID } from 'node:crypto'
 import { dirname } from 'node:path'
 import { readTrustedSecretFile } from './trusted-file-read.js'
 import { writeDurableFile } from './durable-write.js'
@@ -68,13 +67,15 @@ function parseFlag(content) {
           typeof r.label === 'string' && PRINCIPAL_LABEL_PATTERN.test(r.label) &&
           validGeneration(r.generation) && Number.isSafeInteger(r.since) && r.since > 0) ||
         new Set(doc.historyLabels.map((r) => r.label)).size !== doc.historyLabels.length ||
-        new Set([...doc.labels, ...doc.historyLabels.map((r) => r.label)]).size > MAX_KILL_SWITCH_LABELS) {
+        (doc.historyFloor !== undefined && (doc.historyFloor === null ||
+          !Number.isSafeInteger(doc.historyFloor.since) || doc.historyFloor.since < 0 || !validGeneration(doc.historyFloor.generation)))) {
       return { reason: 'the kill-switch file has unrecognised history metadata' }
     }
   }
   return { all: doc.all, labels: [...new Set(doc.labels)], generation: typeof doc.generation === 'string' ? doc.generation : 'legacy',
     historySince: hasHistory ? doc.historySince : (Number.isSafeInteger(doc.updatedAt) && doc.updatedAt > 0 ? doc.updatedAt : null),
-    historyLabels: hasHistory ? doc.historyLabels : [] }
+    historyLabels: hasHistory ? doc.historyLabels : [], historyFloor: doc.historyFloor ?? { since: 0, generation: 'absent' },
+    updatedAt: Number.isSafeInteger(doc.updatedAt) ? doc.updatedAt : 0 }
 }
 
 export class PrincipalKillSwitch extends EventEmitter {
@@ -91,6 +92,8 @@ export class PrincipalKillSwitch extends EventEmitter {
     this._historySince = 0
     this._historyLabels = new Map()
     this._revision = 0
+    this._highestTime = 0
+    this._historyFloor = { since: 0, generation: 'absent' }
     this._pathOpt = path ?? null
     this._now = now
     this._writeDurable = writeDurable
@@ -124,6 +127,8 @@ export class PrincipalKillSwitch extends EventEmitter {
     if (read.status === 'refused') return this._failClosed(`the kill-switch file is not trusted (${read.code})`)
     const parsed = parseFlag(read.content)
     if ('reason' in parsed) return this._failClosed(parsed.reason)
+    this._historyFloor = parsed.historyFloor
+    this.observeTime(Math.max(parsed.updatedAt, parsed.historySince ?? 0, parsed.historyFloor.since, ...parsed.historyLabels.map((r) => r.since)))
     this._generation = parsed.generation
     this._historySince = parsed.historySince ?? this._now()
     this._historyLabels = new Map(parsed.historyLabels.map((r) => [r.label, r]))
@@ -152,7 +157,7 @@ export class PrincipalKillSwitch extends EventEmitter {
   _changed() {
     const signature = JSON.stringify([
       this._all, [...this._labels].sort(), this._generation, this._historySince,
-      [...this._historyLabels.values()].sort((a, b) => a.label.localeCompare(b.label)), this._health.ok,
+      [...this._historyLabels.values()].sort((a, b) => a.label.localeCompare(b.label)), this._historyFloor, this._health.ok,
     ])
     if (signature === this._stateSignature) return
     this._stateSignature = signature
@@ -160,19 +165,45 @@ export class PrincipalKillSwitch extends EventEmitter {
     this.emit('change')
   }
 
-  /** A label boundary applies only to grants that could precede it. */
-  historyWindow(label, createdAt) {
-    const local = this._historyLabels.get(label)
+  /** The daemon shares its in-memory high-water mark with this writer. */
+  observeTime(time = this._now()) {
+    if (Number.isSafeInteger(time)) this._highestTime = Math.max(this._highestTime, time)
+    this._clock?.observeTime(this._highestTime)
+    return this._highestTime
+  }
+
+  setClock(clock) {
+    this._clock = clock
+    clock.observeTime(this._highestTime)
+  }
+
+  _nextStamp() {
+    const stamp = this._clock ? this._clock.nextStamp() : Math.max(this._now(), this._highestTime + 1)
+    this.observeTime(stamp)
+    return stamp
+  }
+
+  /** Reader identity always includes the label generation, independent of timestamps. */
+  historyWindow(label) {
+    const local = this._historyLabels.get(label) ?? this._historyFloor
     return {
       generation: this._generation,
-      labelGeneration: local && createdAt <= local.since ? local.generation : null,
-      since: Math.max(this._historySince, local?.since ?? 0),
+      labelGeneration: local.generation,
+      since: Math.max(this._historySince, local.since),
     }
   }
 
-  _hasLabelCapacity(label) {
-    return this._labels.has(label) || this._historyLabels.has(label) ||
-      new Set([...this._labels, ...this._historyLabels.keys()]).size < MAX_KILL_SWITCH_LABELS
+  _labelHistory(label, since) {
+    const records = new Map(this._historyLabels)
+    const floor = { ...this._historyFloor }
+    if (!records.has(label) && records.size >= MAX_KILL_SWITCH_LABELS) {
+      const oldest = [...records.values()].reduce((a, b) => a.since <= b.since ? a : b)
+      records.delete(oldest.label)
+      floor.since = Math.max(floor.since, oldest.since)
+      floor.generation = String(since)
+    }
+    records.set(label, { label, generation: String(since), since })
+    return { records, floor }
   }
 
   /** Called only by store upkeep after a trusted refresh and any durable removals. */
@@ -182,6 +213,7 @@ export class PrincipalKillSwitch extends EventEmitter {
       storedEntries.some((e) => e == null || typeof e.label !== 'string' ||
         (e.label === r.label && (!Number.isSafeInteger(e.createdAt) || e.createdAt <= r.since))))
     if (kept.length === this._historyLabels.size) return
+    // Nothing stored precedes these records, so other labels keep their windows.
     const outcome = this._persist({ ...this.snapshot(), historyLabels: kept })
     if (!outcome.durable) return
     this._historyLabels = new Map(kept.map((r) => [r.label, r]))
@@ -200,9 +232,10 @@ export class PrincipalKillSwitch extends EventEmitter {
 
   _persist(state) {
     const text = JSON.stringify({ version: KILL_SWITCH_VERSION, all: state.all, labels: state.labels,
-      updatedAt: state.updatedAt ?? this._now(), generation: state.generation ?? this._generation,
+      updatedAt: state.updatedAt ?? this._nextStamp(), generation: state.generation ?? this._generation,
       historySince: state.historySince ?? this._historySince,
       historyLabels: state.historyLabels ?? [...this._historyLabels.values()],
+      historyFloor: state.historyFloor ?? this._historyFloor,
     }, null, 2) + '\n'
     try {
       mkdirSync(dirname(this.path), { recursive: true, mode: 0o700 })
@@ -226,17 +259,22 @@ export class PrincipalKillSwitch extends EventEmitter {
     else if (typeof selector?.label === 'string' && PRINCIPAL_LABEL_PATTERN.test(selector.label)) {
       // Never acknowledge a state the boot reader rejects (it would fail closed to disable-ALL).
       // Re-disabling a listed label remains available at capacity.
-      if (!this._hasLabelCapacity(selector.label)) return { ok: false, code: 'TOO_MANY_LABELS' }
+      if (!this._labels.has(selector.label) && this._labels.size >= MAX_KILL_SWITCH_LABELS) return { ok: false, code: 'TOO_MANY_LABELS' }
       this._labels.add(selector.label)
     } else return { ok: false, code: 'BAD_REQUEST' }
+    const updatedAt = this._nextStamp()
     if (selector.all === true) {
-      this._generation = randomUUID()
-      this._historySince = this._now()
+      this._generation = String(updatedAt)
+      this._historySince = updatedAt
       this._historyLabels.clear()
-    } else this._historyLabels.set(selector.label, { label: selector.label, generation: randomUUID(), since: this._now() })
-    this._changed()
+    } else {
+      const { records, floor } = this._labelHistory(selector.label, updatedAt)
+      this._historyLabels = records
+      this._historyFloor = floor
+    }
     const state = this.snapshot()
-    const outcome = this._persist(state)
+    const outcome = this._persist({ ...state, updatedAt })
+    this._changed()
     return { ok: true, durable: outcome.durable, persistError: outcome.error, state }
   }
 
@@ -254,17 +292,15 @@ export class PrincipalKillSwitch extends EventEmitter {
     else if (typeof selector?.label === 'string' && PRINCIPAL_LABEL_PATTERN.test(selector.label)) {
       // A label cannot be re-enabled while everything is disabled: that is `enable --all`.
       if (this._all) return { ok: false, code: 'ALL_DISABLED', state: this.snapshot() }
-      if (!this._hasLabelCapacity(selector.label)) return { ok: false, code: 'TOO_MANY_LABELS' }
       labels.delete(selector.label)
     } else return { ok: false, code: 'BAD_REQUEST' }
-    const historyLabels = new Map(this._historyLabels)
-    const updatedAt = this._now()
-    if (selector.all === true) historyLabels.clear()
-    else historyLabels.set(selector.label, { label: selector.label, generation: randomUUID(), since: updatedAt })
+    const updatedAt = this._nextStamp()
+    const { records: historyLabels, floor: historyFloor } = selector.all === true
+      ? { records: new Map(), floor: this._historyFloor } : this._labelHistory(selector.label, updatedAt)
     const next = { all, labels: [...labels].sort(),
-      generation: selector.all === true ? randomUUID() : this._generation, updatedAt,
+      generation: selector.all === true ? String(updatedAt) : this._generation, updatedAt,
       historySince: selector.all === true ? updatedAt : this._historySince,
-      historyLabels: [...historyLabels.values()],
+      historyLabels: [...historyLabels.values()], historyFloor,
     }
     const outcome = this._persist(next)
     if (!outcome.published) return { ok: false, code: 'PERSIST_FAILED', state: this.snapshot() }
@@ -275,6 +311,7 @@ export class PrincipalKillSwitch extends EventEmitter {
     this._generation = next.generation
     this._historySince = next.historySince
     this._historyLabels = historyLabels
+    this._historyFloor = historyFloor
     this._all = all
     this._labels = labels
     this._health = { ok: true, status: 'ok', reason: null }

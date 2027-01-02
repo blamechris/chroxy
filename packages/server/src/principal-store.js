@@ -217,6 +217,10 @@ export class PrincipalStore extends EventEmitter {
     this._allowTestInsert = allowTestInsert === true
     this._upkeepTimer = null
     this._historyCache = null
+    this._highestTime = 0
+    this._ambiguousIds = new Set()
+    this._dirtyRevocations = false
+    this._brakes?.killSwitch?.setClock?.(this)
     /** @type {Map<string, object>} */
     this._entries = new Map()
     this._invalidRaw = []
@@ -241,10 +245,22 @@ export class PrincipalStore extends EventEmitter {
       throw new Error('principal brakes need a killSwitch and an auditAvailable gate')
     }
     this._brakes = brakes
+    brakes.killSwitch.setClock?.(this)
     this._historyCache = null
   }
 
   now() { return this._now() }
+
+  /** Observation stamps, unlike future expiry deadlines, seed the daemon's clock fence. */
+  observeTime(time = this._now()) {
+    if (Number.isSafeInteger(time)) this._highestTime = Math.max(this._highestTime, time)
+    return this._highestTime
+  }
+
+  nextStamp() {
+    this._highestTime = Math.max(this._now(), this._highestTime + 1)
+    return this._highestTime
+  }
 
   /** Doctor-readable state: `{ ok, status: 'ok'|'absent'|'invalid', code, reason }`. */
   health() { return { ...this._health } }
@@ -308,26 +324,27 @@ export class PrincipalStore extends EventEmitter {
       ids.add(parsed.entry.principalId)
       entries.push(parsed.entry)
     }
-    // A label names exactly one live grant: every entry of a duplicated live label is dropped.
+    // Keep ambiguous records addressable for revoke, and latch refusal for this daemon.
     const liveByLabel = new Map()
     for (const e of entries) {
       if (this._reservesLabel(e)) liveByLabel.set(e.label, (liveByLabel.get(e.label) ?? 0) + 1)
     }
-    const kept = entries.filter((e) => {
-      if (this._reservesLabel(e) && liveByLabel.get(e.label) > 1) { invalid.push(e); return false }
-      return true
-    })
+    for (const e of entries) {
+      if (this._reservesLabel(e) && liveByLabel.get(e.label) > 1) this._ambiguousIds.add(e.principalId)
+    }
+    const kept = entries
     return this._setHealth({ ok: true, status: 'ok', code: null, reason: null }, kept, invalid)
   }
 
   _setHealth(health, entries, invalidRaw) {
     if (JSON.stringify([...this._entries.values()]) !== JSON.stringify(entries)) this._historyCache = null
+    for (const e of entries) this.observeTime(Math.max(e.createdAt, e.revokedAt ?? 0))
     this._health = health
     this._entries = new Map(entries.map((e) => [e.principalId, e]))
     this._invalidRaw = invalidRaw
     if (invalidRaw.length > 0) log.warn(`${invalidRaw.length} principal store entr${invalidRaw.length === 1 ? 'y was' : 'ies were'} ignored (invalid or duplicate label)`)
     if (!health.ok) log.error(`Principal store invalid, every principal is refused: ${health.reason}`)
-    this.emit('change')
+    if (!this._revoking) this.emit('change')
     return this.health()
   }
 
@@ -346,6 +363,7 @@ export class PrincipalStore extends EventEmitter {
    * Revoked records remain until expiry as well as the retention deadline.
    */
   prune() {
+    this.observeTime()
     this.refresh()
     const now = this._now()
     for (const [id, revoke] of this._revokedInMemory) {
@@ -360,6 +378,7 @@ export class PrincipalStore extends EventEmitter {
       return now >= deadline
     })
     if (victims.length === 0) {
+      if (this._dirtyRevocations && !this._persist().durable) return { removed: 0, durable: false }
       this._pruneHistoryLabels()
       return { removed: 0, durable: true }
     }
@@ -404,6 +423,7 @@ export class PrincipalStore extends EventEmitter {
     const e = this._entries.get(principalId)
     if (!e) return 'invalid'
     if (this._revokedAt(e) !== null) return 'revoked'
+    if (this._ambiguousIds.has(principalId)) return 'invalid'
     if (!(this._now() < e.expiresAt)) return 'expired'
     const brakes = this._brakes
     if (brakes) {
@@ -477,11 +497,13 @@ export class PrincipalStore extends EventEmitter {
 
   /** The live grant identities used to bound journal retention (no reload). */
   historyReaders() {
+    const liveIds = new Set([...this._entries.keys()].filter((id) => this.isLive(id)))
+    if (liveIds.size === 0) return []
     const killSwitch = this._brakes?.killSwitch
     const revision = killSwitch?.revision ?? killSwitch?.generation
     if (!this._historyCache || this._historyCache.killSwitch !== killSwitch || this._historyCache.revision !== revision) {
       const readers = [...this._entries.values()].map((entry) => {
-        const window = killSwitch?.historyWindow?.(entry.label, entry.createdAt)
+        const window = killSwitch?.historyWindow?.(entry.label)
         const identity = [entry, window?.generation ?? killSwitch?.generation ?? null]
         if (window?.labelGeneration) identity.push(window.labelGeneration)
         const key = createHash('sha256').update(JSON.stringify(identity)).digest('hex')
@@ -491,7 +513,7 @@ export class PrincipalStore extends EventEmitter {
     }
     // Liveness is always checked, even without a change event: expiry and audit gates
     // can change just through time. Only the immutable identity hashes are cached.
-    return this._historyCache.readers.filter((r) => this.isLive(r.principalId)).map(({ principalId, key, since }) => ({
+    return this._historyCache.readers.filter((r) => liveIds.has(r.principalId)).map(({ principalId, key, since }) => ({
       principal: this._summary(this._entries.get(principalId)), key, since,
     }))
   }
@@ -511,21 +533,24 @@ export class PrincipalStore extends EventEmitter {
    * @returns {{ found: false } | { found: true, principalId: string, label: string, alreadyRevoked: boolean, durable: boolean, persistError: string|null }}
    */
   revoke(selector) {
-    this.refresh()
+    this._revoking = true
+    try { this.refresh() } finally { this._revoking = false }
     let target = null
     if (typeof selector?.principalId === 'string') target = this._entries.get(selector.principalId) ?? null
     else if (typeof selector?.label === 'string') {
       for (const e of this._entries.values()) {
         if (e.label === selector.label && this._reservesLabel(e)) { target = e; break }
       }
+      target ??= [...this._entries.values()].find((e) => e.label === selector.label && this._revokedAt(e) === null) ?? null
     }
     if (target === null) return { found: false }
     const alreadyRevoked = this._revokedAt(target) !== null
-    if (!alreadyRevoked) this._revokedInMemory.set(target.principalId, { at: this._now(), expiresAt: target.expiresAt })
+    if (!alreadyRevoked) this._revokedInMemory.set(target.principalId, { at: this.nextStamp(), expiresAt: target.expiresAt })
     this._historyCache = null
-    this.emit('change')
+    this._dirtyRevocations = true
     // Persist even when already revoked in memory: an earlier persist may have failed.
     const outcome = this._persist()
+    this.emit('change')
     return { found: true, principalId: target.principalId, label: target.label, alreadyRevoked, durable: outcome.durable, persistError: outcome.error }
   }
 
@@ -538,6 +563,7 @@ export class PrincipalStore extends EventEmitter {
     try {
       mkdirSync(dirname(this.path), { recursive: true, mode: 0o700 })
       const r = this._writeDurable(this.path, text)
+      if (r.durable) this._dirtyRevocations = false
       if (!r.durable) log.error(`Principal store written but not confirmed durable (${r.unconfirmed})`)
       return { durable: r.durable, error: r.durable ? null : (r.unconfirmed ?? 'unconfirmed') }
     } catch (err) {
@@ -562,12 +588,16 @@ export class PrincipalStore extends EventEmitter {
         if (e.label === parsed.entry.label && this._reservesLabel(e)) throw new Error('duplicate live label')
       }
     }
+    const stamp = this.nextStamp()
+    parsed.entry.expiresAt += stamp - parsed.entry.createdAt
+    parsed.entry.createdAt = stamp
     this._entries.set(parsed.entry.principalId, parsed.entry)
     this._health = { ok: true, status: 'ok', code: null, reason: null }
     this._historyCache = null
-    this.emit('change')
     const outcome = this._persist()
+    this.emit('change')
     if (outcome.error) throw new Error(`principal store write failed (${outcome.error})`)
+    return parsed.entry
   }
 }
 

@@ -50,6 +50,6 @@ export function insertPrincipal(store, over = {}) {
     ttlMs: over.ttlMs,
   }, { tokenHash: hashPrincipalToken(token), principalId: over.principalId ?? 'pr-1', now: store.now() })
   if (!built.ok) throw new Error(`fixture grant refused: ${built.code}`)
-  store._testOnlyInsertEntry(built.entry)
-  return { token, entry: built.entry }
+  const entry = store._testOnlyInsertEntry(built.entry)
+  return { token, entry }
 }

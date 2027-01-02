@@ -167,10 +167,10 @@ describe('cursor reasons', () => {
     assert.equal(journal.resolveCursor(SID, 'garbage').gap.reason, 'unknown_cursor')
   })
 
-  it('a holder that had seen nothing (seq 0) loses nothing to a different journal id', () => {
+  it('a seq-zero cursor from a different journal is still unknown', () => {
     const { journal } = makeJournal()
     journal.record(msg(1))
-    assert.equal(journal.resolveCursor(SID, { sessionId: SID, journalId: 'old', seq: 0 }).gap, null)
+    assert.equal(journal.resolveCursor(SID, { sessionId: SID, journalId: 'old', seq: 0 }).gap.reason, 'unknown_cursor')
   })
 
   it('a deliberate reset mints a new id; the old cursor reports journal_reset and replay starts at the new window', () => {

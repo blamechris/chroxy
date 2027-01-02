@@ -205,7 +205,7 @@ export class PrincipalSubscriptions {
 
   /** Put one journal entry on the wire (an object literal, so the frame roster scanner sees the type). */
   _emitEvent(sub, entry, replay) {
-    if (entry.seq <= this._journal.visibleAfter(sub.sessionId, sub.client.principal?.principalId)) return
+    if (!this._journal.canReadEntry(sub.sessionId, sub.client.principal?.principalId, entry)) return
     this._send(sub.ws, {
       type: 'principal_event',
       requestId: sub.requestId,

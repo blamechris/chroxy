@@ -85,7 +85,7 @@ describe('principal store upkeep', () => {
     } })
     const dead = insertPrincipal(store, { ttlMs: 100 })
     store.revoke({ principalId: 'pr-1' })
-    clock.advance(DAY)
+    clock.advance(DAY + 1)
     fail = true
     assert.equal(store.prune().durable, false)
     assert.equal(store._revokedInMemory.has('pr-1'), true)

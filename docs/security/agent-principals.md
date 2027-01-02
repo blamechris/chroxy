@@ -1211,8 +1211,12 @@ S9. S8 owns `createdBy` persistence and the gen high-water mark; S12 consumes th
 - **A principal granted late sees only its read window (§7.1).** Journaling requires live
   coverage of that session, and every reader starts after the head at coverage admission.
   Expiry is checked by time, store changes and startup. Kill-switch transitions start new
-  windows, including for unrelated live readers. Pages and subscriptions enforce the same
+  windows for the affected labels while unrelated readers keep their windows. Pages and subscriptions enforce the same
   persisted boundaries; no transcript history is backfilled.
+  The daemon keeps an in-memory highest observed time, so new boundaries stay above earlier
+  content even after a clock rollback, and content stamped below a boundary stays hidden until
+  the clock catches up. A clock rollback across a daemon restart can still expose snapshot
+  content stamped while the clock was ahead.
 - **Observe does not show tool inputs (S3).** A supervisor sees tool names, ids, verdicts and
   (unfloored) descriptions, not the inputs; it reads results and assistant text.
 - **Journal lifetime and incarnations (S3).** A journal is deleted with its session on any removal

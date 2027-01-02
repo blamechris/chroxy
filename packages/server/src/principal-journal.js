@@ -66,7 +66,7 @@ import { createLogger } from './logger.js'
 import { writeDurableFile } from './durable-write.js'
 import { readTrustedSecretFile } from './trusted-file-read.js'
 import { sanitizeToolInput, redactWhole } from './redaction.js'
-import { classifyBroadcast, StreamAccumulator, truncateEventData, FORWARDED_TYPES } from './agent-control/events.js'
+import { classifyBroadcast, StreamAccumulator, truncateEventData, FORWARDED_TYPES, MAX_ACTIVE_STREAMS } from './agent-control/events.js'
 import { SEQ_RESERVATION_STEP } from './session-message-history.js'
 
 const log = createLogger('principal-journal')
@@ -268,6 +268,9 @@ export class PrincipalJournal {
     /** is this session currently held by the SessionManager? A frame about one that is not is not journaled. */
     this._live = () => true
     this._coverage = null
+    this._observeTime = () => {}
+    this._coverageWork = null
+    this._streamEpochs = new Map()
     /** bumps on every create or restore of a session id */
     this._incarnations = new Map()
     this._flushTimer = null
@@ -314,7 +317,7 @@ export class PrincipalJournal {
   _fresh(sessionId, mintedBy, superseded = []) {
     return {
       sessionId, journalId: this._newId(), nextSeq: 1, confirmedReserved: 0, events: [], holes: [],
-      readers: {}, superseded, mintedBy, dead: false, retryAt: 0, dirty: false, listeners: new Set(),
+      readers: {}, coverageEpoch: 0, superseded, mintedBy, dead: false, retryAt: 0, dirty: false, listeners: new Set(),
     }
   }
 
@@ -326,7 +329,9 @@ export class PrincipalJournal {
       if (e === null || typeof e !== 'object' || !Number.isSafeInteger(e.seq) || e.seq <= prev) return null
       if (!Number.isSafeInteger(e.ts) || typeof e.type !== 'string' || e.data === null || typeof e.data !== 'object' || Array.isArray(e.data)) return null
       prev = e.seq
-      out.push(deepFreeze({ seq: e.seq, ts: e.ts, type: e.type, data: e.data, ...(e.truncated === true ? { truncated: true } : {}) }))
+      if (e.coverageEpoch !== undefined && (!Number.isSafeInteger(e.coverageEpoch) || e.coverageEpoch < 0)) return null
+      out.push(deepFreeze({ seq: e.seq, ts: e.ts, type: e.type, data: e.data,
+        ...(e.coverageEpoch !== undefined ? { coverageEpoch: e.coverageEpoch } : {}), ...(e.truncated === true ? { truncated: true } : {}) }))
     }
     return out
   }
@@ -368,12 +373,15 @@ export class PrincipalJournal {
   }
 
   /** The per-session state, loading it from the sidecar on first touch. */
-  _state(sessionId) {
+  _state(sessionId, readers) {
     let state = this._sessions.get(sessionId)
-    if (state) return this._syncCoverage(state)
+    if (state) {
+      if (state.dead && this._now() >= state.retryAt) this._recover(state)
+      return this._syncCoverage(state, readers)
+    }
     state = this._load(sessionId)
     this._sessions.set(sessionId, state)
-    return this._syncCoverage(state)
+    return this._syncCoverage(state, readers)
   }
 
   _load(sessionId) {
@@ -408,6 +416,7 @@ export class PrincipalJournal {
 
     const state = {
       readers: this._validReaders(m.readers) ? m.readers : {},
+      coverageEpoch: Number.isSafeInteger(m.coverageEpoch) && m.coverageEpoch >= 0 ? m.coverageEpoch : 0,
       sessionId, journalId: m.journalId, nextSeq: 1, confirmedReserved: 0, events, holes,
       superseded: superseded.slice(-MAX_SUPERSEDED),
       mintedBy: ['fresh', 'restart_loss', 'journal_reset'].includes(m.mintedBy) ? m.mintedBy : 'fresh',
@@ -448,7 +457,7 @@ export class PrincipalJournal {
     return JSON.stringify({
       version: FILE_VERSION, sessionId: state.sessionId, journalId: state.journalId,
       reservedThrough: Math.max(state.confirmedReserved, state.nextSeq - 1), headSeq: state.nextSeq - 1,
-      readers: state.readers, clean, mintedBy: state.mintedBy, superseded: state.superseded, holes: state.holes,
+      readers: state.readers, coverageEpoch: state.coverageEpoch, clean, mintedBy: state.mintedBy, superseded: state.superseded, holes: state.holes,
     })
   }
 
@@ -507,6 +516,8 @@ export class PrincipalJournal {
       this._flushTimer = null
     }
     this._closed = true
+    if (this._coverageWork !== null) clearImmediate(this._coverageWork)
+    this._coverageWork = null
     this.flush()
     for (const state of this._sessions.values()) {
       if (state.dead || state.dirty || state.nextSeq === 1 && state.confirmedReserved === 0) continue
@@ -524,12 +535,24 @@ export class PrincipalJournal {
    */
   record(message) {
     try {
+      this._observeTime(this._now())
       if (this._closed || typeof message?.sessionId !== 'string' || message.sessionId.length === 0) return
       if (this._enabled() !== true) return
       const sessionId = message.sessionId
       if (this._live(sessionId) !== true) return
-      this._state(sessionId) // load the sidecar on first touch
-      if (!this._sessions.has(sessionId)) return
+      const readers = this._coverage?.(sessionId)
+      if (readers?.size === 0) return
+      const state = this._state(sessionId, readers) // one coverage decision per frame
+      if (state.dead) return // never classify or append after an unconfirmed boundary
+      const streamKey = JSON.stringify([sessionId, message.messageId])
+      let coverageEpoch
+      if (message.type === 'stream_start') {
+        if (!this._streamEpochs.has(streamKey) && this._streamEpochs.size >= MAX_ACTIVE_STREAMS) this._streamEpochs.delete(this._streamEpochs.keys().next().value)
+        this._streamEpochs.set(streamKey, { sessionId, epoch: state.coverageEpoch })
+      } else if (message.type === 'stream_end') {
+        coverageEpoch = this._streamEpochs.get(streamKey)?.epoch
+        this._streamEpochs.delete(streamKey)
+      }
       const floor = this._floorFor(sessionId)
       const type = message.type
       if (type === 'tool_start') floor.onToolStart(message)
@@ -547,8 +570,9 @@ export class PrincipalJournal {
         events = []
       }
       for (const event of events) {
+        if (this._coverage && event.type === 'assistant_text' && coverageEpoch === undefined) continue
         const data = this._scrub(floor, event)
-        if (data !== null) this._append(sessionId, event.type, data)
+        if (data !== null) this._append(sessionId, event.type, data, state, coverageEpoch)
       }
       if (type === 'tool_result') floor.onToolResult(message.toolUseId)
       else if (type === 'result' || type === 'agent_idle') floor.onTurnEnd()
@@ -635,8 +659,7 @@ export class PrincipalJournal {
    * @param {object} data
    * @returns {JournalEntry|null}
    */
-  _append(sessionId, type, data) {
-    const state = this._state(sessionId)
+  _append(sessionId, type, data, state = this._state(sessionId), coverageEpoch) {
     if (state.dead) {
       if (this._now() < state.retryAt) return null
       this._recover(state)
@@ -646,7 +669,7 @@ export class PrincipalJournal {
       this._kill(state)
       return null
     }
-    const entry = this._shape(seq, type, data)
+    const entry = this._shape(seq, type, data, coverageEpoch)
     state.nextSeq = seq + 1
     state.events.push(entry)
     while (state.events.length > this._maxEvents) state.events.shift()
@@ -659,7 +682,7 @@ export class PrincipalJournal {
   }
 
   /** Redact, bound to the per-event cap, freeze. */
-  _shape(seq, type, data) {
+  _shape(seq, type, data, coverageEpoch) {
     let body
     try {
       body = sanitizeToolInput(data, { maxChars: 1_000_000 })
@@ -667,7 +690,7 @@ export class PrincipalJournal {
     } catch {
       body = { note: 'event payload could not be redacted' }
     }
-    const envelope = JSON.stringify({ seq: Number.MAX_SAFE_INTEGER, ts: Number.MAX_SAFE_INTEGER, type, truncated: true, data: {} })
+    const envelope = JSON.stringify({ seq: Number.MAX_SAFE_INTEGER, ts: Number.MAX_SAFE_INTEGER, type, coverageEpoch: Number.MAX_SAFE_INTEGER, truncated: true, data: {} })
     const budget = Math.max(2, this._eventMaxBytes - byteLength(envelope) + 2)
     let truncated = false
     let serialized
@@ -683,9 +706,9 @@ export class PrincipalJournal {
       body = truncateEventData(body, type, budget)
       truncated = true
     }
-    let entry = { seq, ts: this._now(), type, data: body, ...(truncated ? { truncated: true } : {}) }
+    let entry = { seq, ts: this._now(), type, data: body, ...(coverageEpoch !== undefined ? { coverageEpoch } : {}), ...(truncated ? { truncated: true } : {}) }
     if (byteLength(JSON.stringify(entry)) > this._eventMaxBytes) {
-      entry = { seq, ts: entry.ts, type, data: { truncated: true, originalType: type }, truncated: true }
+      entry = { seq, ts: entry.ts, type, ...(coverageEpoch !== undefined ? { coverageEpoch } : {}), data: { truncated: true, originalType: type }, truncated: true }
     }
     return deepFreeze(entry)
   }
@@ -751,13 +774,37 @@ export class PrincipalJournal {
     return readers !== null && typeof readers === 'object' && !Array.isArray(readers) &&
       Object.keys(readers).length <= 256 && Object.values(readers).every((r) =>
         typeof r?.key === 'string' && /^[0-9a-f]{64}$/.test(r.key) &&
-        Number.isSafeInteger(r.afterSeq) && r.afterSeq >= 0)
+        Number.isSafeInteger(r.afterSeq) && r.afterSeq >= 0 &&
+        (r.epoch === undefined || (Number.isSafeInteger(r.epoch) && r.epoch >= 0)) &&
+        (r.since === undefined || (Number.isSafeInteger(r.since) && r.since >= 0)))
   }
 
   /** Install the daemon's live, session-scoped grant lookup. Standalone journals omit it. */
   setCoverage(readersFor) {
     this._coverage = readersFor
     this.reconcileCoverage(true)
+  }
+
+  setTimeObserver(observe) { this._observeTime = observe }
+
+  /** Changes reconcile lazily, yielding between sessions and disk entries. Reads check coverage immediately. */
+  scheduleCoverage() {
+    if (this._coverageWork !== null || this._closed || !this._coverage) return
+    const work = this._coverageSteps()
+    const step = () => {
+      this._coverageWork = null
+      if (this._closed || work.next().done) return
+      this._coverageWork = setImmediate(step)
+    }
+    this._coverageWork = setImmediate(step)
+  }
+
+  *_coverageSteps() {
+    yield* this._pruneSteps((id) => this._live(id) === true && this._coverage(id).size > 0)
+    for (const state of [...this._sessions.values()]) {
+      this._syncCoverage(state)
+      yield
+    }
   }
 
   /** Remove uncovered sidecars at boot; subsequent changes touch loaded journals only. */
@@ -767,24 +814,25 @@ export class PrincipalJournal {
     for (const state of [...this._sessions.values()]) this._syncCoverage(state)
   }
 
-  _syncCoverage(state) {
+  _syncCoverage(state, readers) {
     if (this._closed || !this._coverage) return state
-    const readers = this._live(state.sessionId) === true ? this._coverage(state.sessionId) : new Map()
+    readers ??= this._live(state.sessionId) === true ? this._coverage(state.sessionId) : new Map()
     if (readers.size === 0) {
       this.removeSession(state.sessionId)
       return this._fresh(state.sessionId, 'fresh')
     }
     const next = Object.create(null)
     let changed = Object.keys(state.readers).length !== readers.size
-    for (const [id, key] of readers) {
+    for (const [id, value] of readers) {
+      const { key, since = 0 } = typeof value === 'string' ? { key: value } : value
       const old = Object.hasOwn(state.readers, id) ? state.readers[id] : null
-      next[id] = old?.key === key ? old : { key, afterSeq: state.nextSeq - 1 }
+      next[id] = old?.key === key ? old : { key, afterSeq: state.nextSeq - 1, epoch: state.coverageEpoch + 1, since }
       if (next[id] !== old) changed = true
     }
     if (changed) {
       state.readers = next
-      // A stream can span a coverage boundary; retain no text from before that boundary.
-      this._accumulator.removeSession(state.sessionId)
+      state.coverageEpoch++
+      // Streams retain their starting epoch; continuing readers keep their in-flight text.
       // Publish read boundaries before a page or replay can use them. Reservations include them too.
       if (!this._confirmedWrite(this._metaPath(state.sessionId), this._metaDoc(state, false))) this._kill(state)
     }
@@ -797,6 +845,14 @@ export class PrincipalJournal {
     const state = this._state(sessionId)
     if (state.dead) return Number.MAX_SAFE_INTEGER
     return Object.hasOwn(state.readers, principalId) ? state.readers[principalId].afterSeq : Number.MAX_SAFE_INTEGER
+  }
+
+  canReadEntry(sessionId, principalId, entry) {
+    if (entry.seq <= this.visibleAfter(sessionId, principalId)) return false
+    const reader = this._sessions.get(sessionId)?.readers[principalId]
+    if (!this._coverage || principalId === undefined) return true
+    return entry.ts >= (reader?.since ?? 0) && (entry.coverageEpoch === undefined ||
+      entry.coverageEpoch >= (reader?.epoch ?? Number.MAX_SAFE_INTEGER))
   }
 
   /** Tell the journal which sessions currently exist; a frame about any other is not journaled. */
@@ -842,7 +898,9 @@ export class PrincipalJournal {
     return {
       ...resolved,
       afterSeq: Math.min(resolved.headSeq, Math.max(resolved.afterSeq, floor)),
-      gap: resolved.afterSeq < floor ? null : resolved.gap,
+      gap: cursor && cursor.journalId !== resolved.journalId && principalId !== undefined
+        ? { reason: 'unknown_cursor' }
+        : (resolved.gap?.reason === 'unknown_cursor' ? resolved.gap : (resolved.afterSeq < floor ? null : resolved.gap)),
     }
   }
 
@@ -864,8 +922,7 @@ export class PrincipalJournal {
       }
       return { ...base, afterSeq: cursor.seq, gap: null }
     }
-    // A different journal id. A holder that had seen nothing lost nothing.
-    if (cursor.seq === 0) return { ...base, afterSeq: fromStart, gap: null }
+    // Even an empty cursor from a different journal cannot identify this window.
     const known = state.superseded.find((s) => s.journalId === cursor.journalId)
     const reason = known ? known.reason : (state.mintedBy === 'restart_loss' ? 'restart_loss' : 'unknown_cursor')
     return { ...base, afterSeq: fromStart, gap: { reason } }
@@ -895,12 +952,14 @@ export class PrincipalJournal {
     }
     const upper = Math.min(maxSeq, headSeq, ...ranges.filter((r) => r.from > after).map((r) => r.from - 1))
     const events = []
+    let scanned = after
     for (const e of state.events) {
       if (e.seq <= after) continue
       if (e.seq > upper || events.length >= limit) break
-      events.push(e)
+      scanned = e.seq
+      if (this.canReadEntry(sessionId, principalId, e)) events.push(e)
     }
-    const lastSeq = events.length > 0 ? events[events.length - 1].seq : after
+    const lastSeq = scanned
     return { journalId: state.journalId, headSeq, events, gap, lastSeq }
   }
 
@@ -935,10 +994,22 @@ export class PrincipalJournal {
    * @returns {number} how many journals were removed
    */
   prune(isLive) {
+    const work = this._pruneSteps(isLive)
+    let step
+    do { step = work.next() } while (!step.done)
+    return step.value
+  }
+
+  *_pruneSteps(isLive) {
     let names
     try { names = readdirSync(this._dir) } catch { return 0 }
     let removed = 0
     for (const name of names) {
+      yield
+      if (/^[0-9a-f]{32}\.events\.json\.[1-9][0-9]*\.[0-9a-f]{12}\.tmp$/.test(name)) {
+        try { unlinkSync(join(this._dir, name)); removed++ } catch { /* retried at next boot */ }
+        continue
+      }
       if (!/^[0-9a-f]{32}\.(meta|events)\.json$/.test(name)) continue
       if (name.endsWith('.events.json') && !names.includes(name.replace('.events.json', '.meta.json'))) {
         try { unlinkSync(join(this._dir, name)); removed++ } catch { /* retried at next boot */ }
@@ -972,6 +1043,9 @@ export class PrincipalJournal {
     }
     this._floors.delete(sessionId)
     this._accumulator.removeSession(sessionId)
+    for (const [key, stream] of this._streamEpochs) {
+      if (stream.sessionId === sessionId) this._streamEpochs.delete(key)
+    }
     for (const path of [this._metaPath(sessionId), this._eventsPath(sessionId)]) {
       try { unlinkSync(path) } catch { /* absent */ }
     }

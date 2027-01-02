@@ -54,7 +54,7 @@ it('upkeep retires enabled label history only after the last stored earlier gran
   f.store._writeDurable = writeDurableFile
   f.store.prune()
   assert.deepEqual(f.doc().historyLabels, [])
-  assert.equal(f.store.historyReaders()[0].key, key, 'newer grants do not depend on a retired boundary')
+  assert.notEqual(f.store.historyReaders()[0].key, key, 'retiring a label generation conservatively starts a new reader window')
 })
 
 it('label history stays bounded across on/off cycles and upkeep recovers capacity without dropping disabled labels', () => {
@@ -66,15 +66,18 @@ it('label history stays bounded across on/off cycles and upkeep recovers capacit
   }
   assert.equal(f.doc().historyLabels.length, MAX_KILL_SWITCH_LABELS)
   assert.equal(new PrincipalKillSwitch({ path: f.path, now: f.clock.now }).health().ok, true)
-  const before = readFileSync(f.path, 'utf8')
-  assert.equal(f.sw.disable({ label: 'overflow' }).code, 'TOO_MANY_LABELS')
-  assert.equal(f.sw.enable({ label: 'overflow' }).code, 'TOO_MANY_LABELS')
-  assert.equal(readFileSync(f.path, 'utf8'), before)
+  const before = f.sw.historyWindow(label(0))
+  assert.equal(f.sw.disable({ label: 'overflow' }).ok, true)
+  assert.equal(f.sw.isDisabled('overflow'), true)
+  assert.equal(f.doc().historyLabels.length, MAX_KILL_SWITCH_LABELS)
+  assert.ok(f.doc().historyFloor.since >= before.since)
+  assert.notEqual(f.sw.historyWindow(label(0)).labelGeneration, before.labelGeneration)
+  assert.equal(f.sw.enable({ label: 'overflow' }).ok, true)
   f.sw.disable({ label: label(0) })
   f.store.prune()
   assert.deepEqual(f.doc().historyLabels.map((r) => r.label), [label(0)])
   assert.equal(f.sw.isDisabled(label(0)), true)
-  assert.equal(f.sw.disable({ label: 'overflow' }).ok, true)
+  assert.equal(new PrincipalKillSwitch({ path: f.path, now: f.clock.now }).health().ok, true)
 })
 
 it('same-clock label changes still create a new window', () => {

@@ -16,6 +16,10 @@ import { fakeClock, insertPrincipal, tempPrincipalDir, testPrincipalStore } from
 const cleanups = []
 afterEach(() => { while (cleanups.length) cleanups.pop()(); mock.restoreAll(); syncBuiltinESMExports(); mock.timers.reset() })
 
+async function settled(journal) {
+  while (journal._coverageWork !== null) await new Promise((resolve) => setImmediate(resolve))
+}
+
 function fixture() {
   const d = tempPrincipalDir()
   cleanups.push(d.cleanup)
@@ -37,7 +41,11 @@ function fixture() {
     servers.push(server)
     return { journal, server }
   }
-  const add = (over = {}) => insertPrincipal(store, { scope: 'observe', ...over })
+  const add = (over = {}) => {
+    const made = insertPrincipal(store, { scope: 'observe', ...over })
+    mock.timers.tick(Math.max(0, made.entry.createdAt - Date.now()))
+    return made
+  }
   const say = (journal, content, sessionId = 'sess-1') => journal.record({ type: 'message', messageType: 'response', sessionId, content })
   const contents = (journal, principalId = 'pr-1') => journal.readFrom('sess-1', 0, 100, undefined, principalId).events.map((e) => e.data.content)
   const restartStore = () => {
@@ -48,7 +56,7 @@ function fixture() {
 }
 
 describe('principal history follows live session coverage', () => {
-  it('records only covered sessions and keeps nothing with no live principal', () => {
+  it('records only covered sessions and keeps nothing with no live principal', async () => {
     const f = fixture()
     const { journal } = f.boot()
     f.say(journal, 'uncovered')
@@ -59,6 +67,7 @@ describe('principal history follows live session coverage', () => {
     assert.deepEqual([...journal._sessions.keys()], ['sess-1'])
     assert.deepEqual(f.contents(journal), ['covered'])
     f.store.revoke({ principalId: 'pr-1' })
+    await settled(journal)
     assert.equal(journal._sessions.size, 0)
     assert.deepEqual(readdirSync(join(f.d.dir, 'journal')), [])
     f.say(journal, 'after revoke')
@@ -90,18 +99,19 @@ describe('principal history follows live session coverage', () => {
     }
   })
 
-  it('expiry removes history and files without frames, connections or a store write', () => {
+  it('expiry removes history and files without frames, connections or a store write', async () => {
     const f = fixture()
     f.add({ ttlMs: 100 })
     const { journal } = f.boot()
     f.say(journal, 'one')
     journal.flush()
     mock.timers.tick(100)
+    await settled(journal)
     assert.equal(journal._sessions.size, 0)
     assert.deepEqual(readdirSync(join(f.d.dir, 'journal')), [])
   })
 
-  it('expiry of one covering principal retains the other principal history', () => {
+  it('expiry of one covering principal retains the other principal history', async () => {
     const f = fixture()
     f.add({ ttlMs: 100 })
     f.add({ principalId: 'pr-2', label: 'second', ttlMs: 1000 })
@@ -111,7 +121,8 @@ describe('principal history follows live session coverage', () => {
     f.say(journal, 'two')
     assert.deepEqual(f.contents(journal, 'pr-2'), ['one', 'two'])
     assert.deepEqual(f.contents(journal), [])
-    mock.timers.tick(900)
+    mock.timers.tick(901)
+    await settled(journal)
     assert.equal(journal._sessions.size, 0)
   })
 
@@ -124,6 +135,7 @@ describe('principal history follows live session coverage', () => {
     f.killSwitch.disable({ label: 'supervisor' })
     f.say(journal, 'off')
     f.killSwitch.enable({ label: 'supervisor' })
+    mock.timers.tick(2)
     f.say(journal, 'after')
     assert.deepEqual(f.contents(journal), ['after'])
   })
@@ -151,7 +163,7 @@ describe('principal history follows live session coverage', () => {
       f.say(journal, 'after')
       const after = new Map(f.store.historyReaders().map((r) => [r.principal.principalId, r]))
       assert.notEqual(after.get('pr-1').key, before.get('pr-1').key)
-      assert.equal(after.get('pr-1').since, Date.now())
+      assert.ok(after.get('pr-1').since >= Date.now())
       if (all) assert.notEqual(after.get('pr-2').key, before.get('pr-2').key)
       else assert.deepEqual(after.get('pr-2'), before.get('pr-2'))
       const check = () => {
@@ -172,7 +184,7 @@ describe('principal history follows live session coverage', () => {
     })
   }
 
-  it('recorded frames reuse cached reader keys until a store or switch change and still expire by time', () => {
+  it('recorded frames reuse cached reader keys until a store or switch change and still expire by time', async () => {
     const f = fixture()
     f.add({ ttlMs: 1000 })
     f.add({ principalId: 'pr-2', label: 'second', ttlMs: 2000 })
@@ -186,13 +198,16 @@ describe('principal history follows live session coverage', () => {
     // separately below, without a journal, so this counter covers frame work only.
     f.killSwitch.disable({ label: 'supervisor' })
     f.killSwitch.enable({ label: 'supervisor' })
-    assert.ok(spy.mock.callCount() > 0, 'a switch change refreshes keys')
+    f.store.historyReaders()
+    assert.ok(spy.mock.callCount() > 0, 'a switch change refreshes keys when next read')
+    await settled(journal)
     spy.mock.resetCalls()
     f.say(journal, 'new window')
     f.store.historyReaders()
     assert.equal(spy.mock.callCount(), 0)
     mock.timers.tick(1000)
     assert.deepEqual(f.store.historyReaders().map((r) => r.principal.principalId), ['pr-2'])
+    await settled(journal)
     spy.mock.resetCalls()
     f.say(journal, 'after expiry')
     assert.equal(spy.mock.callCount(), 0, 'expiry filters cached keys without hashing')
@@ -247,7 +262,7 @@ describe('principal history follows live session coverage', () => {
     ;({ journal, server } = f.boot())
     assert.deepEqual(f.contents(journal, 'pr-2'), ['after'])
     server.close()
-    mock.timers.tick(200)
+    mock.timers.tick(201)
     ;({ journal } = f.boot())
     assert.equal(journal._sessions.size, 0)
     assert.deepEqual(readdirSync(join(f.d.dir, 'journal')), [])
@@ -307,7 +322,7 @@ describe('principal history follows live session coverage', () => {
     assert.deepEqual(readdirSync(dir), [])
   })
 
-  it('expiry after a restart removes sidecars that have not been loaded', () => {
+  it('expiry after a restart removes sidecars that have not been loaded', async () => {
     const f = fixture()
     f.add({ ttlMs: 100 })
     const first = f.boot()
@@ -317,6 +332,7 @@ describe('principal history follows live session coverage', () => {
     assert.equal(journal._sessions.size, 0)
     assert.equal(readdirSync(join(f.d.dir, 'journal')).length, 2)
     mock.timers.tick(100)
+    await settled(journal)
     assert.deepEqual(readdirSync(join(f.d.dir, 'journal')), [])
   })
 

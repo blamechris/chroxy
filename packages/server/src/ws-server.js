@@ -1503,10 +1503,11 @@ export class WsServer {
     this._principalCoverageTimer = null
     this._principalCoverageChanged = () => this._refreshPrincipalCoverage()
     if (this._principalJournal) {
+      this._principalJournal.setTimeObserver((time) => this._principalStore?.observeTime(time))
       this._principalJournal.setCoverage((id) => {
         const readers = new Map()
-        for (const { principal, key } of this._principalStore?.historyReaders() ?? []) {
-          if (principalMaySee({ principal }, id, 'observe', this._principalPolicyOpts()).ok) readers.set(principal.principalId, key)
+        for (const { principal, key, since } of this._principalStore?.historyReaders() ?? []) {
+          if (principalMaySee({ principal }, id, 'observe', this._principalPolicyOpts()).ok) readers.set(principal.principalId, { key, since })
         }
         return readers
       })
@@ -3808,11 +3809,11 @@ export class WsServer {
   _refreshPrincipalCoverage() {
     if (this._principalCoverageTimer !== null) this._principalTimers.clearTimeout(this._principalCoverageTimer)
     this._principalCoverageTimer = null
-    this._principalJournal?.reconcileCoverage(true)
+    this._principalJournal?.scheduleCoverage()
     const store = this._principalStore
     const live = store?.liveSummaries() ?? []
     if (live.length === 0 || !this._principalJournal) return
-    const delay = Math.max(1, Math.min(...live.map((p) => p.expiresAt)) - store.now())
+    const delay = Math.min(3_600_000, Math.max(1, Math.min(...live.map((p) => p.expiresAt)) - store.now()))
     this._principalCoverageTimer = this._principalTimers.setTimeout(() => {
       this._principalCoverageTimer = null
       this._refreshPrincipalCoverage()
@@ -3829,7 +3830,7 @@ export class WsServer {
     this._clearPrincipalExpiry(client)
     const store = this._principalStore
     if (!store) return
-    const delay = Math.max(0, client.principal.expiresAt - store.now())
+    const delay = Math.min(3_600_000, Math.max(1, client.principal.expiresAt - store.now()))
     const timer = this._principalTimers.setTimeout(() => {
       client._principalExpiryTimer = null
       const state = this._principalState(client)
