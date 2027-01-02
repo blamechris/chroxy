@@ -19,17 +19,21 @@ afterEach(() => { while (cleanups.length) cleanups.pop()(); mock.timers.reset();
 
 function git(...args) { return execFileSync('git', args, { stdio: 'pipe', encoding: 'utf8', timeout: 10_000 }) }
 
-function fixture() {
+function fixture(layout) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'principal-folder-')))
   cleanups.push(() => rmSync(dir, { recursive: true, force: true }))
   const project = join(dir, 'projects', 'one')
   const outside = join(dir, 'elsewhere')
   const worktree = join(outside, 'sess-1')
   mkdirSync(project, { recursive: true })
-  git('init', '--initial-branch=main', project)
+  git('init', '--initial-branch=main', ...(layout === 'separate' ? ['--separate-git-dir', join(dir, 'common')] : []), project)
+  if (layout === 'symlink') {
+    renameSync(join(project, '.git'), join(dir, 'common'))
+    symlinkSync(join(dir, 'common'), join(project, '.git'), 'dir')
+  }
   git('-C', project, '-c', 'user.name=Test', '-c', 'user.email=test@chroxy.test', 'commit', '--allow-empty', '-m', 'init')
   git('-C', project, 'worktree', 'add', '--detach', worktree)
-  const entry = { cwd: worktree, worktreePath: worktree, worktreeRepoDir: project }
+  const entry = { cwd: worktree, worktreePath: worktree, worktreeOrigin: project, worktreeRepoDir: project }
   const manager = { _worktreeBase: outside, getSession: (id) => id === 'sess-1' ? entry : null }
   const ctx = { sessions: { sessionManager: manager } }
   const client = principalClient({ principal: { tier: 'observe', constraints: { cwdRoots: [project] } } })
@@ -39,6 +43,42 @@ function fixture() {
 }
 
 describe('principal folder scope uses recorded worktree origins', () => {
+  for (const layout of ['separate', 'symlink']) {
+    it(`checks an origin with a ${layout} Git directory against its real common directory`, () => {
+      const f = fixture(layout)
+      assert.equal(f.sees(), true)
+      const common = join(f.dir, 'common')
+      if (layout === 'separate') {
+        const commondir = join(common, 'commondir')
+        const backlink = join(common, 'gitdir')
+        writeFileSync(backlink, `${join(f.project, '.git')}\n`)
+        writeFileSync(commondir, `${common}\n`)
+        assert.equal(f.sees(), true, 'a valid linked origin reaches the commondir read')
+        writeFileSync(commondir, 'invalid\nextra\n')
+        assert.equal(f.sees(), false, 'malformed commondir is not absence')
+        writeFileSync(commondir, `${common}\n`)
+        const open = fs.openSync
+        mock.method(fs, 'openSync', (path, ...args) => {
+          if (path === commondir) throw Object.assign(new Error('unreadable'), { code: 'EACCES' })
+          return open(path, ...args)
+        })
+        syncBuiltinESMExports()
+        assert.equal(f.sees(), false, 'unreadable commondir is not absence')
+        mock.restoreAll()
+        syncBuiltinESMExports()
+        rmSync(commondir)
+        rmSync(backlink)
+        assert.equal(f.sees(), true)
+      }
+      const other = join(f.dir, 'other')
+      git('init', other)
+      rmSync(join(f.project, '.git'))
+      if (layout === 'separate') writeFileSync(join(f.project, '.git'), `gitdir: ${join(other, '.git')}\n`)
+      else symlinkSync(join(other, '.git'), join(f.project, '.git'), 'dir')
+      assert.equal(f.sees(), false, 'a different common directory does not match')
+    })
+  }
+
   it('includes an isolated session by its project root, including outgoing frames', () => {
     const f = fixture()
     assert.equal(f.sees(), true)
@@ -52,7 +92,7 @@ describe('principal folder scope uses recorded worktree origins', () => {
     delete f.entry.worktreePath
     assert.equal(f.sees(), false)
     f.entry.worktreePath = f.worktree
-    delete f.entry.worktreeRepoDir
+    delete f.entry.worktreeOrigin
     assert.equal(f.sees(), false)
   })
 
@@ -71,23 +111,23 @@ describe('principal folder scope uses recorded worktree origins', () => {
     const f = fixture()
     const link = join(f.project, 'link')
     symlinkSync(f.outside, link)
-    f.entry.worktreeRepoDir = link
+    f.entry.worktreeOrigin = link
     assert.equal(f.sees(), false)
-    f.entry.worktreeRepoDir = `${link}/../elsewhere`
+    f.entry.worktreeOrigin = `${link}/../elsewhere`
     assert.equal(f.sees(), false)
     mkdirSync(join(f.project, 'child'))
     mkdirSync(join(f.dir, 'child'))
-    f.entry.worktreeRepoDir = `${link}/../child`
+    f.entry.worktreeOrigin = `${link}/../child`
     assert.equal(f.sees(), false, 'dot segments follow the link before comparing the origin')
-    f.entry.worktreeRepoDir = join(f.project, 'child')
+    f.entry.worktreeOrigin = join(f.project, 'child')
     f.client.principal.constraints.cwdRoots = [`${link}/../child`]
     assert.equal(f.sees(), false, 'dot segments follow the link before comparing the root')
-    f.entry.worktreeRepoDir = f.project
+    f.entry.worktreeOrigin = f.project
     f.client.principal.constraints.cwdRoots = [`${link}/..`]
     assert.equal(f.sees(), true, 'roots follow filesystem dot-segment semantics')
     f.client.principal.constraints.cwdRoots = [f.project]
-    f.entry.worktreeRepoDir = join(f.dir, 'projects', 'one-more')
-    mkdirSync(f.entry.worktreeRepoDir)
+    f.entry.worktreeOrigin = join(f.dir, 'projects', 'one-more')
+    mkdirSync(f.entry.worktreeOrigin)
     assert.equal(f.sees(), false, 'a sibling prefix is outside the root')
   })
 
@@ -95,12 +135,12 @@ describe('principal folder scope uses recorded worktree origins', () => {
     const f = fixture()
     const origin = join(f.dir, 'origin')
     symlinkSync(f.project, origin)
-    f.entry.worktreeRepoDir = realpathSync(origin)
+    f.entry.worktreeOrigin = realpathSync(origin)
     assert.equal(f.sees(), true)
     rmSync(origin)
     symlinkSync(f.outside, origin)
     assert.equal(f.sees(), true, 'saved resolved origin is unchanged by retargeting')
-    f.entry.worktreeRepoDir = origin
+    f.entry.worktreeOrigin = origin
     assert.equal(f.sees(), false, 'old unresolved saved origins do not match')
     rmSync(origin)
     symlinkSync(f.project, origin)
@@ -130,11 +170,11 @@ describe('principal folder scope uses recorded worktree origins', () => {
     const f = fixture()
     const child = join(f.project, 'child')
     mkdirSync(child)
-    f.entry.worktreeRepoDir = child
+    f.entry.worktreeOrigin = child
     assert.equal(f.sees(), true)
     const linked = join(f.dir, 'linked')
     git('-C', f.project, 'worktree', 'add', '--detach', linked)
-    f.entry.worktreeRepoDir = linked
+    f.entry.worktreeOrigin = linked
     f.client.principal.constraints.cwdRoots = [linked]
     assert.equal(f.sees(), true)
     const dotgit = join(linked, '.git')
@@ -190,8 +230,8 @@ describe('principal folder scope uses recorded worktree origins', () => {
   it('requires the session binding and refuses removed or manually substituted worktrees', () => {
     const f = fixture()
     for (const fields of [
-      { worktreeRepoDir: '.' }, { worktreeRepoDir: `${f.project}/.` },
-      { worktreeRepoDir: f.outside }, { worktreePath: '.' },
+      { worktreeOrigin: '.' }, { worktreeOrigin: `${f.project}/.` },
+      { worktreeOrigin: f.outside }, { worktreePath: '.' },
       { worktreePath: join(f.outside, 'other') }, { cwd: f.outside },
     ]) {
       const saved = { ...f.entry }
@@ -200,9 +240,9 @@ describe('principal folder scope uses recorded worktree origins', () => {
       Object.assign(f.entry, saved)
     }
     // A manual worktree at the expected path supplies no Chroxy origin binding.
-    delete f.entry.worktreeRepoDir
+    delete f.entry.worktreeOrigin
     assert.equal(f.sees(), false)
-    f.entry.worktreeRepoDir = f.project
+    f.entry.worktreeOrigin = f.project
     git('-C', f.project, 'worktree', 'remove', f.worktree)
     assert.equal(f.sees(), false)
     const other = join(f.dir, 'manual-repo')

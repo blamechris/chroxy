@@ -1,4 +1,5 @@
 /** Offline, bounded read of the existing agent-audit records, oldest to newest. */
+import { constants } from 'node:fs'
 import { open, stat as statPath } from 'node:fs/promises'
 import { stripVTControlCharacters } from 'node:util'
 import { auditLogPaths } from './logger.js'
@@ -69,7 +70,7 @@ async function captureSnapshot(paths) {
       for (const path of paths) {
         const entry = { path, file: null, stat: null }
         files.push(entry)
-        try { entry.file = await open(path, 'r') } catch (error) {
+        try { entry.file = await open(path, constants.O_RDONLY | (constants.O_NONBLOCK || 0)) } catch (error) {
           if (error.code === 'ENOENT') continue
           throw error
         }
@@ -131,6 +132,7 @@ export async function readPrincipalAuditLog({ label, limit = PRINCIPAL_LOG_DEFAU
   const ring = new Array(limit)
   let total = 0
   let skippedLines = 0
+  let matchedPrincipalId = false
   const snapshot = await captureSnapshot(auditLogPaths(logDir))
   try {
     for (const file of snapshot) {
@@ -139,6 +141,7 @@ export async function readPrincipalAuditLog({ label, limit = PRINCIPAL_LOG_DEFAU
         const parsed = line === null ? null : parseLine(line)
         if (parsed === null) { skippedLines++; continue }
         if (parsed === undefined || (label !== undefined && parsed.label !== label && parsed.principalId !== label && !parsed.allAgents)) continue
+        if (label !== undefined && parsed.principalId === label) matchedPrincipalId = true
         ring[total % limit] = parsed.record
         total++
       }
@@ -146,5 +149,5 @@ export async function readPrincipalAuditLog({ label, limit = PRINCIPAL_LOG_DEFAU
   } finally { await closeSnapshot(snapshot) }
   const count = Math.min(total, limit)
   const start = total > limit ? total % limit : 0
-  return { records: Array.from({ length: count }, (_, i) => ring[(start + i) % limit]), skippedLines, hasLogFiles: snapshot.length > 0 }
+  return { records: Array.from({ length: count }, (_, i) => ring[(start + i) % limit]), skippedLines, matchedPrincipalId, hasLogFiles: snapshot.length > 0 }
 }

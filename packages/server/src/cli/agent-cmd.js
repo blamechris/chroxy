@@ -128,6 +128,7 @@ export async function runAgentLog(label, options = {}, deps = {}) {
     e(`Could not read agent audit log: ${printableAuditField(error.message)}`)
     return { ok: false, reason: 'unavailable' }
   }
+  if (result.matchedPrincipalId) e('Disable and enable by label are listed under the label.')
   if (result.skippedLines > 0) e(`Skipped ${result.skippedLines} unreadable audit lines.`)
   if (result.records.length === 0) {
     const folder = printableAuditField(settings.logDir)

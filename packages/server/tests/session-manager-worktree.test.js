@@ -66,6 +66,10 @@ before(async () => {
     start() { throw new Error('simulated start failure on restore') }
   }
   registerProvider('stub-worktree-failstart', FailStartSession)
+  class ResumeSession extends StubSession {
+    static get capabilities() { return { ...super.capabilities, resume: true } }
+  }
+  registerProvider('stub-worktree-resume', ResumeSession)
 })
 
 // ---------------------------------------------------------------------------
@@ -164,7 +168,8 @@ describe('SessionManager worktree isolation', () => {
     mgr._worktreeBase = join(external, 'worktrees')
     try {
       const id = mgr.createSession({ cwd: link, worktree: true })
-      assert.equal(mgr.getSession(id).worktreeRepoDir, realpathSync.native(gitRepo))
+      assert.equal(mgr.getSession(id).worktreeRepoDir, link)
+      assert.equal(mgr.getSession(id).worktreeOrigin, realpathSync.native(gitRepo))
       const client = principalClient({ principal: { tier: 'observe', constraints: { cwdRoots: [gitRepo] } } })
       const sees = (sessionId) => principalMaySee(client, sessionId, 'observe', principalPolicyOptsFromCtx({ sessions: { sessionManager: mgr } })).ok
       assert.equal(sees(id), true)
@@ -181,9 +186,78 @@ describe('SessionManager worktree isolation', () => {
       } finally { rmDirRobust(other) }
       mgr.serializeState()
       const saved = JSON.parse(readFileSync(join(gitRepo, 'session-state.json'), 'utf8'))
-      assert.equal(saved.sessions.find((entry) => entry.id === id).worktreeRepoDir, realpathSync.native(gitRepo))
+      assert.equal(saved.sessions.find((entry) => entry.id === id).worktreeRepoDir, link)
+      assert.equal(saved.sessions.find((entry) => entry.id === id).worktreeOrigin, realpathSync.native(gitRepo))
     } finally {
       mgr.destroyAll()
+      rmSync(external, { recursive: true, force: true })
+    }
+  })
+
+  it('keeps linked project spelling and folder grants through disk restore, retry, recreation and native archive restore', async () => {
+    const external = mkdtempSync(join(tmpdir(), 'chroxy-origin-lifecycle-'))
+    const link = join(external, 'project')
+    symlinkSync(gitRepo, link, 'dir')
+    const managers = []
+    const manager = () => {
+      const mgr = makeManager(gitRepo, { providerType: 'stub-worktree-resume' })
+      mgr._worktreeBase = join(external, 'worktrees')
+      managers.push(mgr)
+      return mgr
+    }
+    try {
+      const mgr = manager()
+      const normal = mgr.createSession({ cwd: link })
+      const id = mgr.createSession({ cwd: link, worktree: true })
+      const client = principalClient({ principal: { tier: 'observe', constraints: { cwdRoots: [link] } } })
+      const check = (current) => {
+        const entry = current.getSession(id)
+        assert.equal(entry.worktreeRepoDir, link, 'requested spelling is preserved')
+        assert.equal(entry.worktreeOrigin, realpathSync.native(gitRepo), 'checked origin is separate')
+        const rows = current.listSessions()
+        const ordinary = rows.find(row => row.sessionId === normal)
+        const isolated = rows.find(row => row.sessionId === id)
+        if (ordinary) assert.equal(isolated.repoCwd, ordinary.repoCwd || ordinary.cwd)
+        assert.equal(isolated.repoCwd, link)
+        assert.equal(principalMaySee(client, id, 'observe', principalPolicyOptsFromCtx({ sessions: { sessionManager: current } })).ok, true)
+      }
+      check(mgr)
+      mgr.serializeState()
+      const restored = manager()
+      restored.restoreState()
+      check(restored)
+      // A failed restore is persisted again before Retry reads it.
+      restored.getSession(id).session.resumeSessionId = 'origin-lifecycle'
+      restored._history.setHistory(id, [{ type: 'message', messageType: 'user_input', content: 'keep this session' }])
+      restored.serializeState()
+      const stateFile = join(gitRepo, 'session-state.json')
+      const saved = JSON.parse(readFileSync(stateFile, 'utf8'))
+      saved.sessions.find(row => row.id === id).provider = 'stub-worktree-failstart'
+      writeFileSync(stateFile, JSON.stringify(saved))
+      const retry = manager()
+      retry.restoreState()
+      assert.equal(retry.getSession(id), null)
+      assert.equal(retry._failedRestores.get(id).saved.worktreeOrigin, realpathSync.native(gitRepo))
+      retry.serializeState()
+      const parked = JSON.parse(readFileSync(stateFile, 'utf8')).sessions.find(row => row.id === id)
+      assert.equal(parked.worktreeOrigin, realpathSync.native(gitRepo), 'failed restore keeps the origin on disk')
+      retry._failedRestores.get(id).saved.provider = 'stub-worktree-resume'
+      rmSync(restored.getSession(id).worktreePath, { recursive: true, force: true })
+      assert.equal((await retry.retryFailedRestore(id)).ok, true)
+      check(retry)
+      retry._claudeTranscriptExists = () => true
+      retry.getSession(id).session.resumeSessionId = 'origin-lifecycle'
+      retry.destroySession(id)
+      await retry.whenArchiveIdle()
+      const row = retry.listArchivedSessions().sessions.find(row => row.sessionId === id)
+      assert.ok(row, 'session archived')
+      const diskArchive = await retry._sessionArchive.getSaved(row.archiveId)
+      assert.equal(diskArchive.saved.worktreeRepoDir, link)
+      assert.equal(diskArchive.saved.worktreeOrigin, realpathSync.native(gitRepo))
+      assert.equal((await retry.restoreArchivedSession(row.archiveId, 'native')).ok, true)
+      check(retry)
+    } finally {
+      for (const mgr of managers.reverse()) mgr.destroyAll()
       rmSync(external, { recursive: true, force: true })
     }
   })
@@ -282,7 +356,7 @@ describe('SessionManager worktree isolation', () => {
     const id = mgr.createSession({ cwd: gitRepo, worktree: true })
     const wtPath = mgr.getSession(id).worktreePath
     assert.ok(wtPath && existsSync(wtPath), 'worktree created')
-    assert.equal(mgr.getSession(id).worktreeRepoDir, realpathSync.native(gitRepo), 'repo dir recorded for GC')
+    assert.equal(mgr.getSession(id).worktreeRepoDir, gitRepo, 'repo dir recorded for GC')
 
     // Persist, then simulate a restart with a fresh manager over the same state
     // file. Do NOT destroyAll — a real restart leaves the worktree dir on disk.
@@ -294,7 +368,7 @@ describe('SessionManager worktree isolation', () => {
     const r = mgr2.getSession(id)
     assert.ok(r, 'session restored under its preserved id')
     assert.equal(r.worktreePath, wtPath, 'rebound to the SAME worktree (not a new one)')
-    assert.equal(r.worktreeRepoDir, realpathSync.native(gitRepo), 'worktreeRepoDir round-tripped (needed for git worktree remove)')
+    assert.equal(r.worktreeRepoDir, gitRepo, 'worktreeRepoDir round-tripped (needed for git worktree remove)')
     assert.equal(r.isolation, 'worktree', 'isolation reported as worktree after restore')
     assert.equal(r.cwd, wtPath, 'cwd points at the worktree')
     assert.ok(existsSync(wtPath), 'rebind did not recreate/destroy the existing worktree')

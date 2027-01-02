@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import fs, { appendFileSync, mkdirSync, readFileSync, writeFileSync, rmSync, renameSync } from 'node:fs'
 import { syncBuiltinESMExports } from 'node:module'
 import { join } from 'node:path'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { Command } from 'commander'
 import * as agentCommand from '../src/cli/agent-cmd.js'
 import { createPrincipalAuditor } from '../src/principal-audit.js'
@@ -51,6 +51,52 @@ function rotationFixture() {
 }
 
 describe('chroxy agent log', () => {
+  it('refuses a FIFO promptly in a bounded child process', { skip: process.platform === 'win32' }, () => {
+    const f = fixture()
+    execFileSync('mkfifo', [f.path], { timeout: 2000 })
+    const script = `
+      import { readPrincipalAuditLog } from './src/principal-audit-reader.js'
+      try {
+        await readPrincipalAuditLog({ logDir: process.argv.at(-1) })
+        process.exitCode = 1
+      } catch (error) {
+        if (error.message !== 'Audit log is not a regular file') throw error
+        console.log('refused FIFO')
+      }
+    `
+    const result = spawnSync(process.execPath, ['--import', './tests/_setup.mjs', '--input-type=module', '-e', script, f.logDir], {
+      encoding: 'utf8', timeout: 3000, killSignal: 'SIGKILL',
+    })
+    assert.notEqual(result.error?.code, 'ETIMEDOUT', 'FIFO reader must refuse the file within three seconds')
+    assert.ifError(result.error)
+    assert.equal(result.status, 0, result.stderr)
+    assert.equal(result.stdout.trim(), 'refused FIFO')
+  })
+
+  it('explains label-only transitions once on stderr when an id matched, with JSON stdout still an array', async () => {
+    const f = fixture()
+    writeFileSync(f.path, line(1, 'reused') + line(2, 'reused')
+      + line(3, 'reused', { principalId: undefined, action: 'disable' })
+      + line(4, 'reused', { principalId: undefined, action: 'enable' }))
+    const notice = 'Disable and enable by label are listed under the label.'
+    for (const json of [false, true]) {
+      f.out.length = 0
+      f.err.length = 0
+      const result = await agentCommand.runAgentLog('p-1', { json }, f.deps)
+      assert.equal(result.ok, true)
+      assert.deepEqual(f.err, [notice])
+      assert.deepEqual(result.records.map(record => record.count), [1])
+      if (json) assert.deepEqual(JSON.parse(f.out.join('\n')), result.records)
+    }
+    for (const selector of ['reused', 'unknown', undefined]) {
+      f.err.length = 0
+      const result = await agentCommand.runAgentLog(selector, {}, f.deps)
+      assert.equal(result.ok, true)
+      assert.deepEqual(f.err, [])
+      if (selector === 'reused') assert.deepEqual(result.records.map(record => record.count), [1, 2, 3, 4])
+    }
+  })
+
   it('reads the existing audit writer offline, filters by label and prints readable lines', async () => {
     const f = fixture()
     initFileLogging({ logDir: f.logDir })
@@ -327,13 +373,17 @@ describe('chroxy agent log', () => {
     const run = () => JSON.parse(execFileSync(process.execPath, [
       '--import', './tests/_setup.mjs', 'src/cli.js', 'agent', 'log', '--json',
     ], { encoding: 'utf8', timeout: 20_000, env: { ...process.env, CHROXY_CONFIG_DIR: configDir, CHROXY_LOG_DIR: custom } }))
-    assert.deepEqual(run().map((record) => record.count), [7], 'environment beats default')
+    writeFileSync(join(configDir, 'config.json'), JSON.stringify({ logLevel: 'info' }))
+    assert.deepEqual(run().map((record) => record.count), [7], 'environment selects the alternate daemon log folder when default config has no logDir')
     writeFileSync(join(configDir, 'config.json'), JSON.stringify({ logDir: f.logDir }))
     assert.deepEqual(run().map((record) => record.count), [8], 'config beats environment')
   })
 
   it('documents reused labels, ids and every-agent records', () => {
     const docs = readFileSync(new URL('../../../docs/security/agent-principals.md', import.meta.url), 'utf8')
+    assert.ok(docs.includes('Disable and enable by label are listed under the label.'))
+    assert.ok(docs.includes('The command reads the default `config.json`'))
+    assert.ok(docs.includes('when the default config has no `logDir`'))
     assert.ok(docs.includes('A reused label selects both sign-ins; each line includes its principal id.'))
     assert.ok(docs.includes('config `logDir`, then `CHROXY_LOG_DIR`, then `<config dir>/logs`'))
   })

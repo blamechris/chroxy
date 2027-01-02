@@ -24,8 +24,26 @@ function linkedCommon(worktree, realpath) {
   return lstatSync(resolved).isDirectory() ? resolved : null
 }
 
+// Origin repositories may keep their common Git directory outside the checkout.
+function originCommon(folder, stat, realpath) {
+  const dotgit = join(folder, '.git')
+  if (stat.isDirectory() || stat.isSymbolicLink()) {
+    const resolved = realpath(dotgit)
+    return lstatSync(resolved).isDirectory() ? resolved : null
+  }
+  if (!stat.isFile()) return null
+  const gitdir = smallPath(dotgit, 'gitdir: ')
+  if (!gitdir) return null
+  try { lstatSync(join(gitdir, 'commondir')) } catch (error) {
+    if (error.code !== 'ENOENT') return null
+    const resolved = realpath(gitdir)
+    return lstatSync(resolved).isDirectory() ? resolved : null
+  }
+  return linkedCommon(folder, realpath)
+}
+
 export function checkedWorktreeOrigin(entry, sessionId, worktreeBase, realpath) {
-  const { worktreePath, worktreeRepoDir: origin } = entry ?? {}
+  const { worktreePath, worktreeOrigin: origin } = entry ?? {}
   if (typeof origin !== 'string' || !isAbsolute(origin)
     || typeof worktreePath !== 'string' || !isAbsolute(worktreePath)
     || worktreePath !== resolve(worktreeBase, sessionId)
@@ -42,9 +60,7 @@ export function checkedWorktreeOrigin(entry, sessionId, worktreeBase, realpath) 
         if (error.code !== 'ENOENT') return null
       }
       if (stat) {
-        const originCommon = stat.isDirectory() ? realpath(dotgit)
-          : stat.isFile() ? linkedCommon(folder, realpath) : null
-        return originCommon === common ? origin : null
+        return originCommon(folder, stat, realpath) === common ? origin : null
       }
       if (dirname(folder) === folder) return null
     }

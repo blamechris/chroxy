@@ -305,15 +305,20 @@ CLI never edits the store file, so daemon and CLI cannot race.
 Only observe has owner approval; the proposed tiers below remain disabled.
 
 **Folder scope.** A cwd-root grant covers a session's current working folder or
-its checked Chroxy worktree origin. Creation saves the resolved `worktreeRepoDir`.
-The saved origin must already be an absolute realpath: old saved origins containing
-links or dot segments do not match; cwd and explicit session-id grants still work.
+its checked Chroxy worktree origin. Creation keeps the requested `worktreeRepoDir`
+for display and folder trust, and saves the resolved path separately as
+`worktreeOrigin`. The saved origin must already be an absolute realpath: sessions
+saved without `worktreeOrigin`, and old saved origins containing
+links or dot segments, do not match. Cwd and explicit session-id grants still work.
 The saved worktree must be the session's own per-session Chroxy path and cwd. Its
 `.git` file must name a Git directory whose `gitdir` points back to that `.git` and
 whose `commondir` resolves to the same common Git directory as the first `.git`
 found walking upward from the origin. That first `.git` may be a directory or a
-linked-worktree file checked through the same back-link. Missing, unreadable,
-nonregular, linked or oversized metadata files, or any different link, give no
+linked-worktree file checked through the same back-link, a separate-git-dir file
+pointing directly at that common directory (no `commondir` file there), or a symlink
+to that directory. The session worktree still requires its linked file and back-link.
+Missing, unreadable, nonregular, linked or oversized metadata files (apart from the
+origin directory symlink), or any different common directory, give no
 origin match. Metadata uses bounded small-file reads; no Git process is spawned.
 An empty folder or another repository placed at a moved project's old path does
 not match. Moving the original project back restores its match. A manual worktree
@@ -1218,10 +1223,17 @@ collapse into one counter line.
 **Local log reader.** `chroxy agent log [label-or-principalId]` reads only the dedicated
 `chroxy-audit.log` and its four numbered rotations, in append order (oldest first).
 It shares the daemon's folder lookup: config `logDir`, then `CHROXY_LOG_DIR`, then `<config dir>/logs`.
+The command reads the default `config.json` in the config directory; it does not
+read an alternate config file passed to `chroxy start --config`. If that daemon
+config sets `logDir`, set `CHROXY_LOG_DIR` to the same folder for this command
+when the default config has no `logDir`; a default config `logDir` takes precedence.
 `CHROXY_CONFIG_DIR` is resolved at invocation. Empty results identify no log file
 yet, file logging off (`CHROXY_NO_FILE_LOGGING=1`), no records for the selector, or
 no records at all, and name the folder. These cases exit 0; JSON remains an array
 and sends the explanation to stderr. A selector accepts a label or a principal id.
+Disable and enable by label are listed under the label. When the selector matches
+a principal id, the command prints that reminder once on stderr, including in JSON
+mode. Label-only transitions are not attributed to an id.
 A reused label selects both sign-ins; each line includes its principal id.
 Global disable/enable and overflow records display as "(all agents)" and also
 appear when filtering for one agent. Plain output quotes values containing spaces,
