@@ -7,7 +7,7 @@ import { existsSync, mkdtempSync, rmSync, readFileSync, writeFileSync, symlinkSy
 import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
-import { probeRuntimeSync, probeRuntime, probeNodeVersionSync, keeperScriptFor, RuntimeRefusedError, formatRuntimeRefusal } from '../src/runtime-preflight.js'
+import { probeRuntimeSync, probeRuntime, probeNodeVersionSync, keeperScriptFor, RuntimeRefusedError, formatRuntimeRefusal, probeNodeArgs, probeNodeOptions, probeArgs, cleanEnv } from '../src/runtime-preflight.js'
 
 const keeper = fileURLToPath(new URL('../src/state-keeper.js', import.meta.url))
 const preflight = fileURLToPath(new URL('../src/runtime-preflight.js', import.meta.url))
@@ -46,7 +46,7 @@ function fakeSpawn(results, calls) {
 
 describe('replacement runtime preflight', () => {
   it('applies NODE_OPTIONS only when the caller passes it', async () => {
-    const broken = '--require /missing/preload.cjs'
+    const broken = '--invalid-inherited-option'
     const before = process.env.NODE_OPTIONS
     process.env.NODE_OPTIONS = broken
     try {
@@ -58,11 +58,11 @@ describe('replacement runtime preflight', () => {
     }
   })
 
-  it('uses explicit launch flags in both probes and tolerates noisy preloads', async () => {
+  it('uses explicit launch flags in both probes and strips code preloads', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'runtime-preload-'))
     try {
       const preload = join(dir, 'preload.cjs')
-      writeFileSync(preload, "process.stdout.write('healthy preload without newline')")
+      writeFileSync(preload, "throw new Error('preload must not run')")
       for (const probe of [probeRuntimeSync, probeRuntime]) {
         assert.equal((await probe({ exe: process.execPath, keeper, nodeArgs: ['--require', preload, '--inspect-brk=0'] })).ok, true)
         assert.equal((await probe({ exe: process.execPath, keeper, nodeOptions: `--require ${preload} "--inspect-brk=0"` })).ok, true)
@@ -72,7 +72,7 @@ describe('replacement runtime preflight', () => {
     } finally { rmSync(dir, { recursive: true, force: true }) }
   })
 
-  it('removes only inspector switches from the effective probe launch', async () => {
+  it('removes inspector and code-loading switches from the effective probe launch', async () => {
     for (const async of [false, true]) {
       const calls = []
       const launch = { exe: '/chosen/node', keeper, nodeArgs: ['--inspect-port', '0', '--inspect-brk=0', '--require', '/literal.cjs'], nodeOptions: '"--inspect-brk=0" --require /literal.cjs' }
@@ -80,9 +80,9 @@ describe('replacement runtime preflight', () => {
         ? await probeRuntime({ ...launch, spawn: fakeSpawn([version, success], calls) })
         : probeRuntimeSync({ ...launch, spawnSync: (...args) => { calls.push(args); return calls.length === 1 ? version : success } })
       assert.equal(report.ok, true)
-      assert.deepEqual(calls[1][1].slice(1, 3), ['--require', '/literal.cjs'])
+      assert.equal(calls[1][1][1], keeper)
       assert.ok(!calls[1][1].some(arg => arg.startsWith('--inspect')))
-      assert.equal(calls[1][2].env.NODE_OPTIONS.trim(), '--require /literal.cjs')
+      assert.equal(calls[1][2].env.NODE_OPTIONS, undefined)
     }
   })
 
@@ -96,6 +96,40 @@ describe('replacement runtime preflight', () => {
         assert.equal((await probe({ exe: process.execPath, keeper, nodeOptions: `--require "${preload.replaceAll('\\', '\\\\')}" --inspect=0` })).ok, true)
       }
     } finally { rmSync(dir, { recursive: true, force: true }) }
+  })
+
+  it('removes underscore loader aliases from arguments and NODE_OPTIONS', () => {
+    for (const flag of ['--experimental_loader', '--experimental-loader']) {
+      assert.deepEqual(probeNodeArgs([flag, 'loader.mjs', '--expose-gc']), ['--expose-gc'])
+      assert.deepEqual(probeNodeArgs([`${flag}=loader.mjs`, '--expose-gc']), ['--expose-gc'])
+      assert.equal(probeNodeOptions(`${flag}=loader.mjs --max_old_space_size=512`), '--max_old_space_size=512')
+    }
+  })
+
+  it('removes inherited eval print and input-type flags while preserving runtime flags', () => {
+    for (const flag of ['--eval', '--print', '--input-type', '--input_type', '-e', '-p']) {
+      assert.deepEqual(probeNodeArgs([flag, 'payload', '--expose-gc']), ['--expose-gc'])
+      assert.deepEqual(probeNodeArgs([`${flag}=payload`, '--expose-gc']), ['--expose-gc'])
+    }
+    assert.deepEqual(probeNodeArgs(['-eprocess.exit(1)', '-pprocess.pid', '-rpreload.cjs', '--import=preload.mjs', '--max_old_space_size=512']), ['--max_old_space_size=512'])
+  })
+
+  it('shares safe launch arguments and environment with own mode', () => {
+    const flags = ['--require', 'a b.cjs', '-rattached.cjs', '-r=attached.cjs', '--import=x.mjs', '--loader', 'x.mjs', '--experimental-loader=x.mjs', '--max-old-space-size=512', '--expose-gc']
+    assert.deepEqual(probeNodeArgs(flags), ['--max-old-space-size=512', '--expose-gc'])
+    assert.equal(probeNodeOptions(String.raw`--requ\ire "a \"quoted\" name.cjs" --max-old-space-size=512`), '--max-old-space-size=512')
+    assert.equal(probeNodeOptions('--require "a name.cjs" --import="x y.mjs" "--loader" "other file.mjs" --experimental-loader=x --max-old-space-size=512'), '--max-old-space-size=512')
+    assert.deepEqual(probeArgs(flags, '/keeper', '/data', ['--own', '--dir', '/data']), ['--disable-warning=ExperimentalWarning', '--max-old-space-size=512', '--expose-gc', '/keeper', '--own', '--dir', '/data'])
+    const saved = process.env.LD_LIBRARY_PATH
+    process.env.LD_LIBRARY_PATH = '/runtime/lib'
+    try {
+      const env = cleanEnv('--require "missing preload.cjs" --max-old-space-size=512')
+      assert.equal(env.LD_LIBRARY_PATH, '/runtime/lib')
+      assert.equal(env.NODE_OPTIONS, '--max-old-space-size=512')
+    } finally {
+      if (saved === undefined) delete process.env.LD_LIBRARY_PATH
+      else process.env.LD_LIBRARY_PATH = saved
+    }
   })
 
   it('selects exactly one JSON probe frame and reports the correct timeout stage', () => {

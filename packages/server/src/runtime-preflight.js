@@ -10,31 +10,43 @@ export function keeperScriptFor(chroxyBin) {
   return join(dirname(realpathSync(chroxyBin)), 'state-keeper.js')
 }
 
-// Inspector switches belong to the replacement, not the short-lived probe.
-export function probeNodeArgs(args) {
-  const words = args.map(arg => arg.replace(/^"(.*)"$/, '$1'))
-  return args.filter((arg, i) => !/^--(?:inspect(?:-brk|-wait|-port)?|debug(?:-brk|-port)?)(?:=|$)/.test(words[i]) && !(i > 0 && /^--(?:inspect|debug)-port$/.test(words[i - 1]) && !arg.startsWith('-')))
+// Keep runtime configuration, but never run inherited code in a probe or keeper.
+export function probeNodeArgs(args, words = args) {
+  const kept = []
+  for (let i = 0; i < args.length; i++) {
+    const word = words[i].replaceAll('_', '-')
+    if (/^--(?:require|import|loader|experimental-loader|eval|print|input-type)(?:=|$)/.test(word) || /^-[rep]/.test(word)) {
+      if (/^(?:--require|--import|--loader|--experimental-loader|--eval|--print|--input-type|-[rep])$/.test(word)) i++
+      continue
+    }
+    if (/^--(?:inspect(?:-brk|-wait|-port)?|debug(?:-brk|-port)?)(?:=|$)/.test(word)) {
+      if (/^--(?:inspect|debug)-port$/.test(word) && words[i + 1] && !words[i + 1].startsWith('-')) i++
+      continue
+    }
+    kept.push(args[i])
+  }
+  return kept
 }
 
-function probeNodeOptions(options) {
-  // Node tokenizes NODE_OPTIONS with double quotes and backslash escapes.
-  // Never strip text inside a quoted preload filename.
+export function probeNodeOptions(options) {
+  // Preserve each original token's quoting and escapes for Node's parser.
   const tokens = options?.match(/(?:[^\s"\\]|\\.|"(?:[^"\\]|\\.)*")+/g)
-  return tokens ? probeNodeArgs(tokens).join(' ') : undefined
+  return tokens ? probeNodeArgs(tokens, tokens.map(token => token.replace(/\\(.)|"/g, (_, escaped) => escaped || ''))).join(' ') : undefined
 }
 
-function cleanEnv(nodeOptions) {
+export function cleanEnv(nodeOptions) {
   const env = {}
   for (const key of ['HOME', 'PATH', 'TMPDIR', 'TEMP', 'TMP', 'LD_LIBRARY_PATH', 'DYLD_LIBRARY_PATH', 'DYLD_FALLBACK_LIBRARY_PATH', 'SystemRoot', 'SYSTEMROOT', 'windir', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA']) {
     if (process.env[key]) env[key] = process.env[key]
   }
-  if (nodeOptions) env.NODE_OPTIONS = nodeOptions
+  const cleaned = probeNodeOptions(nodeOptions)
+  if (cleaned) env.NODE_OPTIONS = cleaned
   return env
 }
 
-function probeArgs(nodeArgs, keeper, dir) {
+export function probeArgs(nodeArgs, keeper, dir, modeArgs = ['--probe', '--dir', dir]) {
   // Warning switches must precede a preserved end-of-options delimiter.
-  return ['--disable-warning=ExperimentalWarning', ...probeNodeArgs(nodeArgs), keeper, '--probe', '--dir', dir]
+  return ['--disable-warning=ExperimentalWarning', ...probeNodeArgs(nodeArgs), keeper, ...modeArgs]
 }
 
 function spawnOptions(timeout, nodeOptions) {

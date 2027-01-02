@@ -29,6 +29,25 @@ PATH="/opt/homebrew/opt/node@22/bin:$PATH" npx chroxy start
 
 The server prints a QR code. Scan it with the Chroxy app to connect.
 
+## Data folder ownership toolkit
+
+The keeper/client toolkit for exclusive state ownership is present but is not
+connected to ordinary server startup yet (Refs #10318). Continue to run only one
+server per data folder. Installing this toolkit does not lock a running server's
+folder, change migration behavior or create waiting receipts or a protocol file.
+
+When explicitly acquired by a caller, the keeper holds the folder's SQLite lock
+and writes only `session-state.json`, `session-state.json.bak` and their temporary
+files. Other data, including configuration, credentials, archives, schedules and
+environments, is outside that guarantee. Older servers ignore the lock entirely.
+
+Keep the data folder on a local filesystem. A network drive cannot be counted as
+protected: run only one server on it. The toolkit classifies known network drives
+as unsupported and unknown filesystems as unverified; this stage adds no startup
+warning or refusal. Sharing a folder between a host and a VM or container cannot
+be detected, so avoid sharing that folder between servers even when each side
+reports a local filesystem.
+
 ## Docker
 
 The root `Dockerfile` builds a self-contained image of the chroxy daemon. It

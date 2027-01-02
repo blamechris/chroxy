@@ -156,8 +156,11 @@ Before activating lock-enabled code, update every deploy-script installation and
 verify no older tick is still in flight; run a later tick from the updated daily
 checkout. Other machines that skip this prerequisite require an attended update.
 Legacy scripts ignore the additional state fields and cannot provide the floor. The first lock-enabled deployment has no automatic rollback to
-pre-lock code and must be attended. This change installs no lock file or receipt
-writer. Histories with no protocol file impose no protocol restriction. Refs #10318.
+pre-lock code and must be attended. The keeper/client toolkit now includes a
+state-family writer, but ordinary server startup does not acquire it yet. There
+is no startup lock, receipt writer or tracked state-lock protocol file in this
+stage; installing the toolkit does not activate the deploy floor. Histories with
+no protocol file impose no protocol restriction. Refs #10318.
 
 ### Safety-critical writes are mandatory
 
