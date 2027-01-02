@@ -13,10 +13,10 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import { createAgentControlMcpServer } from '../../src/agent-control/mcp-server.js'
 
-async function harness(readOnly, run) {
+async function harness(readOnly, run, options = {}) {
   let calls = 0
   const manager = { get: async () => { calls++; throw Object.assign(new Error('fixture connection attempted'), { code: 'CONNECT_ATTEMPTED' }) } }
-  const { mcp } = createAgentControlMcpServer({ readOnly, clientManager: manager })
+  const { mcp } = createAgentControlMcpServer({ readOnly, clientManager: manager, ...options })
   const sdk = new Client({ name: 'dispatch-fixture', version: '1' })
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair()
   try {
@@ -30,6 +30,35 @@ async function harness(readOnly, run) {
 }
 
 describe('MCP dispatch gate (in-memory transport, no real daemon)', () => {
+  it('an agent sign-in never echoes unknown argument keys, values, or tool names in early errors', async () => {
+    await harness(true, async (sdk, count) => {
+      const key = 'sk-ant-api03-' + 'a'.repeat(48)
+      const value = 'sk-proj-' + 'b'.repeat(48)
+      const replies = [
+        await sdk.callTool({ name: 'chroxy_daemon_info', arguments: { [key]: value } }),
+        await sdk.callTool({ name: 'chroxy_wait_events', arguments: { timeoutMs: value } }),
+        await sdk.callTool({ name: key, arguments: {} }),
+        await sdk.callTool({ name: 'chroxy_daemon_info', arguments: { caller_private_field: value } }),
+      ]
+      assert.ok(replies[0].structuredContent.error.includes('unknown argument'))
+      assert.ok(replies[1].structuredContent.error.includes('timeoutMs'))
+      for (const reply of replies) {
+        assert.equal(reply.isError, true)
+        assert.equal(JSON.stringify(reply).includes(key), false)
+        assert.equal(JSON.stringify(reply).includes(value), false)
+        assert.equal(JSON.stringify(reply).includes('caller_private_field'), false)
+      }
+      assert.equal(count(), 0)
+    }, { principal: true })
+  })
+  it('the host-token mode still says what is wrong with an argument', async () => {
+    await harness(false, async (sdk, count) => {
+      const reply = await sdk.callTool({ name: 'chroxy_set_thinking_level', arguments: { sessionId: 's', level: 7 } })
+      assert.equal(reply.structuredContent.error, "invalid arguments for 'chroxy_set_thinking_level': level: Invalid input")
+      assert.equal((await sdk.callTool({ name: 'no_such_tool', arguments: {} })).structuredContent.error, 'unknown tool: no_such_tool')
+      assert.equal(count(), 0)
+    })
+  })
   it('read-only mode refuses every mutation tool before any connection I/O', async () => {
     await harness(true, async (sdk, count) => {
       for (const [name, args] of [

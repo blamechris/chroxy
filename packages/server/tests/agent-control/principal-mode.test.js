@@ -136,6 +136,8 @@ describe('principal connection resolver', { skip: process.platform === 'win32' }
     assert.equal(resolveTarget({ tokenFile: path }).token, PRINCIPAL_TOKEN)
     assert.equal(resolveTarget({ env: { CHROXY_AGENT_TOKEN_FILE: path } }).token, PRINCIPAL_TOKEN)
     assert.equal(resolveTarget({ tokenFile: path, env: { CHROXY_AGENT_TOKEN_FILE: path } }).ok, true)
+    assert.equal(resolveTarget({ tokenFile: path, env: { CHROXY_AGENT_TOKEN_FILE: '' } }).ok, true)
+    assert.equal(resolveTarget({ env: { CHROXY_AGENT_TOKEN_FILE: '' } }).reason, 'token_file_unset')
     assert.equal(resolveTarget({ tokenFile: path, env: { CHROXY_AGENT_TOKEN_FILE: tokenFile() } }).reason, 'token_file_conflict')
   })
   it('refuses URL overrides and always selects a loopback port', () => {
@@ -201,8 +203,8 @@ describe('principal CLI startup', () => {
     env.CHROXY_AGENT_CONTROL_TOKEN = PRIMARY_TOKEN
     return env
   }
-  it('refuses a missing file without MCP output, credential output or a host-token fallback', async () => {
-    const child = spawn(process.execPath, [cli, 'agent-control', '--stdio', '--principal', '--token-file', join(tempDir(), 'absent')], { env: environment(), stdio: ['pipe', 'pipe', 'pipe'] })
+  it('refuses a malformed file without MCP output, credential output or a host-token fallback', async () => {
+    const child = spawn(process.execPath, [cli, 'agent-control', '--stdio', '--principal', '--token-file', tokenFile('malformed')], { env: environment(), stdio: ['pipe', 'pipe', 'pipe'] })
     let stdout = '', stderr = ''
     child.stdout.on('data', c => { stdout += c })
     child.stderr.on('data', c => { stderr += c })
@@ -212,9 +214,24 @@ describe('principal CLI startup', () => {
       assert.equal(signal, null, 'the CLI exits by itself, without a timeout kill')
       assert.equal(code, 1)
       assert.equal(stdout, '')
-      assert.ok(stderr.includes(process.platform === 'win32' ? 'Creating agent sign-ins is not supported on Windows.' : 'Agent token file is missing.'))
+      assert.ok(stderr.includes(process.platform === 'win32' ? 'Creating agent sign-ins is not supported on Windows.' : 'not a trusted Chroxy agent token file'))
       assert.equal(stderr.includes(PRIMARY_TOKEN), false)
     } finally { clearTimeout(timer); child.kill('SIGKILL') }
+  })
+  for (const missing of [false, true]) it(`starts before the daemon with a ${missing ? 'missing' : 'valid'} token file`, { skip: process.platform === 'win32' }, async () => {
+    const path = missing ? join(tempDir(), 'missing') : tokenFile()
+    const transport = new StdioClientTransport({ command: process.execPath,
+      args: [cli, 'agent-control', '--stdio', '--principal', '--token-file', path], env: environment(), stderr: 'pipe' })
+    const sdk = new Client({ name: 'watch-before-daemon', version: '1' })
+    try {
+      await sdk.connect(transport)
+      assert.equal((await sdk.listTools()).tools.length, 5)
+      for (let i = 0; i < 2; i++) {
+        const reply = await sdk.callTool({ name: 'chroxy_list_sessions', arguments: {} })
+        assert.equal(reply.structuredContent.code, missing ? 'TOKEN_FILE_MISSING' : 'not_running')
+        assert.ok(reply.structuredContent.error.includes(missing ? 'revoked' : 'not running'))
+      }
+    } finally { await sdk.close(); await transport.close() }
   })
   for (const source of ['flag', 'env']) it(`lists Watch tools through real CLI stdio using the ${source} file`, { skip: process.platform === 'win32' }, async () => {
     const env = environment()
@@ -369,6 +386,7 @@ function scriptedClient({ pages = {}, subscribe = 'ok', subscribeReply = null } 
       throw new Error(`unexpected ${type}`)
     },
     notify(type, fields) { log.push({ type, ...fields }) },
+    async unsubscribePrincipal(sessionIds) { client.notify('principal_unsubscribe', { sessionIds }) },
     waitForMessage(predicate, timeoutMs) {
       let cancel
       const promise = new Promise((resolve, reject) => {
@@ -550,6 +568,7 @@ describe('PrincipalObserver.waitEvents', () => {
     client = scriptedClient({ pages: { a, b: [{}, { events: [ev(2)], cursor: { sessionId: 'b', journalId: 'j1', seq: 2 } }] } })
     const waiting = new PrincipalObserver(client).waitEvents({ sessionIds: ['a', 'b'], timeoutMs: 5000 })
     await settle()
+    client.push({ type: 'principal_event', sessionId: 'a', journalSeq: 1 })
     client.push({ type: 'principal_event', sessionId: 'b', journalSeq: 2 })
     const r = await waiting
     assert.deepEqual(r.events.map((e) => [e.sessionId, e.seq]), [['b', 2]])
@@ -619,6 +638,27 @@ describe('PrincipalObserver.waitEvents', () => {
     client.teardown(Object.assign(new Error('connection closed (code=4401)'), { code: 'NOT_CONNECTED' }))
     await assert.rejects(waiting, { code: 'NOT_CONNECTED' })
     assert.ok(Date.now() - started < 1000, 'rejected at once, not at the 60 s timeout')
+  })
+
+  it('an abort during the cleanup fence closes the connection before the wait exits', async () => {
+    const client = scriptedClient()
+    const controller = new AbortController()
+    let cleaning
+    const cleanupStarted = new Promise(resolve => { cleaning = resolve })
+    let release
+    const cleanupFence = new Promise(resolve => { release = resolve })
+    let closes = 0
+    client.unsubscribePrincipal = async () => { cleaning(); await cleanupFence }
+    client.close = async () => { closes++; client.teardown(new Error('closed')); release() }
+    const waiting = new PrincipalObserver(client).waitEvents({ sessionIds: ['a'], timeoutMs: 50 }, { signal: controller.signal })
+    try {
+      await cleanupStarted
+      controller.abort()
+      assert.equal(closes, 1, 'closing starts synchronously when the budget or caller aborts')
+      await waiting
+      assert.equal(client.state, 'closed')
+      assert.equal(client.listenerCount(), 0)
+    } finally { release(); await waiting }
   })
 
   it('every request in a wait gets only what is left of the aggregate ceiling', async () => {

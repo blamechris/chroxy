@@ -273,9 +273,9 @@ const PRINCIPAL_TOOLS = {
   },
 
   chroxy_wait_events: {
-    description: `Block until any of the given granted sessions has journal events past its cursor, a gap, or the timeout (max ${MAX_WAIT_EVENTS_MS} ms) — use this instead of polling. Permission requests are journal events, so a session that starts waiting on a permission prompt wakes the call. Returns { events, cursors, gaps, more, timedOut }: \`cursors\` is an array in exactly the shape of the \`cursors\` argument, so pass it back unchanged to continue where this call stopped. \`timedOut: true\` with no events means nothing new arrived, never that the work is done. A gap with \`ended: true\` means the daemon ended that session's subscription (removed, no longer granted, overflow); it is not read again in that call. Omit sessionIds to watch the first ${MAX_SESSION_IDS} granted sessions (\`sessionsTruncated\` says when there were more). One wait at a time per connection. The whole call returns within timeoutMs plus about 5 s for the final reads.`,
+    description: `Block until any of the given granted sessions has journal events past its cursor, a gap, or the timeout (max ${MAX_WAIT_EVENTS_MS} ms) — use this instead of polling. Permission requests are journal events, so a session that starts waiting on a permission prompt wakes the call. Returns { events, cursors, gaps, more, timedOut }: \`cursors\` is an array in exactly the shape of the \`cursors\` argument, so pass it back unchanged to continue where this call stopped. \`timedOut: true\` with no events means nothing new arrived, never that the work is done. A gap with \`ended: true\` means the daemon ended that session's subscription (removed, no longer granted, overflow); it is not read again in that call. Unavailable caller-supplied ids are listed in \`unavailable\`, without distinguishing missing from ungranted. Omit sessionIds to watch up to ${MAX_SESSION_IDS} granted sessions, prioritizing previous cursors (\`sessionsTruncated\` says when there were more). The event limit is shared fairly. One wait at a time per connection. The whole call returns within timeoutMs plus about 5 s for final reads and subscription cleanup.`,
     argsSchema: z.object({
-      sessionIds: PrincipalSessionIds.optional().describe('Granted session ids to watch. Any id that is not granted refuses the call with scope_denied.'),
+      sessionIds: PrincipalSessionIds.optional().describe('Session ids to watch. Missing or ungranted ids are listed as unavailable; visible sessions continue.'),
       cursors: z.array(PrincipalCursor).max(MAX_SESSION_IDS).optional().describe('Cursors from a previous result, at most one per session; a session without one starts from its oldest retained event.'),
       timeoutMs: z.number().int().min(0).max(MAX_WAIT_EVENTS_MS).optional().describe(`How long to wait for something new (default 30000, max ${MAX_WAIT_EVENTS_MS}). 0 reads once without waiting.`),
       limit: z.number().int().min(1).max(MAX_PAGE_LIMIT).optional().describe(`Max events returned across all sessions (default 50, max ${MAX_PAGE_LIMIT}).`),
@@ -419,7 +419,9 @@ class ClientManager {
       // A FAILED connect must not linger as `this._client` — the next
       // `get()` needs to try again, not return a dead/half-open client.
       try { await client.close() } catch { /* already tearing down */ }
-      if (principal) throw Object.assign(new Error(principalFailureMessage(err).message), { code: err.code || 'unavailable' })
+      if (principal) throw Object.assign(new Error(err.code === 'RATE_LIMITED' ? err.message : principalFailureMessage(err).message), {
+        code: err.code || 'unavailable', ...(err.code === 'RATE_LIMITED' ? { retryAfterMs: err.retryAfterMs } : {}),
+      })
       throw err
     } finally {
       this._connectingClient = null
@@ -557,22 +559,29 @@ export function createAgentControlMcpServer(opts = {}) {
 
   mcp.setRequestHandler(CallToolRequestSchema, async (req, extra) => {
     const name = req.params.name
+    const failure = (message, fields = {}) => errorResult(redactPublicText(message, clientManager.lastToken),
+      Object.fromEntries(Object.entries(fields).map(([key, value]) => [key, typeof value === 'string' ? redactPublicText(value, clientManager.lastToken) : value])))
     // Hard gate — independent of what ListTools advertised, and checked BEFORE the
     // tool lookup so it holds in principal mode too, where the mutation tools are not
     // in the table at all. "read-only mode mutation tools must be absent AND
     // unavailable by direct call."
     if (readOnly && MUTATION_TOOL_NAMES.has(name)) {
-      return errorResult(`'${name}' is a mutation tool and this agent-control server is running in ${principal ? '--principal (read-only observer)' : '--read-only'} mode`, { code: 'READ_ONLY_MODE' })
+      return failure(`'${name}' is a mutation tool and this agent-control server is running in ${principal ? '--principal (read-only observer)' : '--read-only'} mode`, { code: 'READ_ONLY_MODE' })
     }
     const tool = Object.hasOwn(toolTable, name) ? toolTable[name] : null
-    if (!tool) return errorResult(`unknown tool: ${String(name).slice(0, 64)}`)
+    if (!tool) return failure(principal ? 'unknown tool' : `unknown tool: ${String(name).slice(0, 64)}`)
     // Runtime validation against the BOUNDED zod schema — the JSON Schema in
     // `definition.inputSchema` documents shape to the MCP host, but a
     // description is not a guard; this is the actual enforcement, run
     // before any connect/I/O.
     const parsed = tool.argsSchema.safeParse(req.params.arguments || {})
     if (!parsed.success) {
-      return errorResult(`invalid arguments for '${name}': ${parsed.error.issues.map((i) => `${i.path.join('.') || '(root)'}: ${i.message}`).join('; ')}`, { code: 'INVALID_ARGUMENTS' })
+      if (!principal) return failure(`invalid arguments for '${name}': ${parsed.error.issues.map((i) => `${i.path.join('.') || '(root)'}: ${i.message}`).join('; ')}`, { code: 'INVALID_ARGUMENTS' })
+      // An outside agent may have put its own token in an argument: name only what we know.
+      const known = new Set(Object.keys(tool.argsSchema.shape))
+      const problems = [...new Set(parsed.error.issues.map(i =>
+        i.code === 'unrecognized_keys' ? 'unknown argument' : known.has(i.path[0]) ? `invalid ${i.path[0]}` : 'invalid arguments'))]
+      return failure(`invalid arguments for '${name}': ${problems.join('; ')}`, { code: 'INVALID_ARGUMENTS' })
     }
     try {
       if (principal && name === 'chroxy_wait_events') {
@@ -588,7 +597,10 @@ export function createAgentControlMcpServer(opts = {}) {
       const detail = principal && ['AUTH_DISABLED', 'auth_disabled', 'agents_off', 'AGENTS_OFF', 'expired', 'EXPIRED', 'connection_limit', 'audit_unavailable', 'NOT_CONNECTED'].includes(err.code) ? principalFailureMessage(err).message : getErrorMessage(err)
       const message = redactPublicText(detail, clientManager.lastToken)
       logToStderr(`tool '${name}' failed:`, message)
-      return errorResult(message, typeof err?.code === 'string' ? { code: redactPublicText(err.code, clientManager.lastToken) } : {})
+      return failure(message, {
+        ...(typeof err?.code === 'string' ? { code: err.code } : {}),
+        ...(err?.code === 'RATE_LIMITED' && Number.isFinite(err.retryAfterMs) ? { retryAfterMs: err.retryAfterMs } : {}),
+      })
     }
   })
 
@@ -708,9 +720,9 @@ export async function main(options) {
 
 /**
  * #9121: `--principal` startup. Fails fast (one stderr line, exitCode 1, nothing on
- * stdout, nothing started) when the principal token file is unset, absent, untrusted
- * or malformed, or when a URL override is present, so an MCP host never
- * registers a server that can only fail. The check is the same resolver every
+ * stdout, nothing started) when arguments or the token file are unsafe or malformed.
+ * Daemon availability is checked lazily on each call, so the host may start first.
+ * The check is the same resolver every
  * connect uses. The token it reads is not kept here: each connect re-reads the file,
  * so a rotated token takes effect on the next reconnect.
  */
@@ -718,7 +730,7 @@ async function mainPrincipal(parsed) {
   const url = parsed.url
   const identityPublicKey = parsed.identityPublicKey ?? process.env.CHROXY_AGENT_CONTROL_PIN
   const check = resolvePrincipalConnectionTarget({ explicitUrl: url, tokenFile: parsed.tokenFile, port: parsed.port })
-  if (!check.ok) {
+  if (!check.ok && !['not_running', 'liveness_unverified', 'missing_port', 'TOKEN_FILE_MISSING'].includes(check.reason)) {
     logToStderr(`refusing to start in --principal mode: ${principalTargetMessage(check)}`)
     process.exitCode = 1
     return

@@ -727,6 +727,30 @@ export class AgentControlClient extends EventEmitter {
     this._send({ ...fields, type })
   }
 
+  /** Unsubscribe has no ack: a correlated read fences it, including limiter refusals. */
+  async unsubscribePrincipal(sessionIds, timeoutMs) {
+    const deadline = Date.now() + Math.max(0, timeoutMs)
+    while (this.state === 'ready') {
+      const delay = Math.max(0, (this._principalRetryAt || 0) - Date.now())
+      if (Date.now() + delay >= deadline) break
+      if (delay) await new Promise(resolve => setTimeout(resolve, delay))
+      if (this.state !== 'ready') return
+      try {
+        this.notify('principal_unsubscribe', { sessionIds })
+        await this.request('principal_sessions_snapshot', {}, {
+          replyType: 'principal_sessions_snapshot_result', refusalTypes: ['session_error', 'error'],
+          timeoutMs: Math.max(1, deadline - Date.now()),
+        })
+        return
+      } catch (err) {
+        if (err.code !== 'RATE_LIMITED') break
+      }
+    }
+    // Closing the socket ends every subscription, even when the limiter prevents
+    // confirming an unsubscribe inside the caller's remaining time budget.
+    await this.close()
+  }
+
   /**
    * Wait for the first ready-state message `predicate` accepts (#9121: the principal
    * observer's doorbell). Resolves with the message, or with `null` when `timeoutMs`
@@ -1807,6 +1831,13 @@ export class AgentControlClient extends EventEmitter {
    */
   _processReadyMessage(rawMsg) {
     const msg = this._redactMessageDeep(rawMsg)
+    if (this.principal && msg.type === 'rate_limited') {
+      const retryAfterMs = Number.isFinite(msg.retryAfterMs) && msg.retryAfterMs >= 0 ? msg.retryAfterMs : 60_000
+      this._principalRetryAt = Date.now() + retryAfterMs
+      // The daemon supplies no requestId. No outstanding request can safely assume
+      // it was admitted; settle all of them, including a blocked doorbell, at once.
+      this._rejectAllPending(Object.assign(new Error('Chroxy message limit reached. Retry after the indicated delay.'), { code: 'RATE_LIMITED', retryAfterMs }))
+    }
     if (msg.type === 'input_ack' && typeof msg.clientMessageId === 'string') {
       const key = this._inputAckKey(msg.sessionId, msg.clientMessageId)
       const pending = this._pendingInputAcks.get(key)

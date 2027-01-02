@@ -61,9 +61,10 @@ export function refusedMessage(code) {
 
 
 export const noSignedInServer = 'No Chroxy server with sign-in was found. If one runs without sign-in, agent limits do not apply there.'
+export const principalNotRunningMessage = 'Chroxy is not running. Start the local Chroxy server and try again.'
 
 export function principalTokenFileMessage(code) {
-  return code === 'TOKEN_FILE_MISSING' ? 'Agent token file is missing.'
+  return code === 'TOKEN_FILE_MISSING' ? 'Agent token file is missing. It may have been revoked.'
     : code === 'TOKEN_FILE_PERMISSIONS' ? 'Agent token file is too open. Set its permissions to 0600.'
       : 'This is not a trusted Chroxy agent token file. Use its original owner-only regular file; links are refused.'
 }
@@ -75,6 +76,7 @@ export function principalConnectionMessage(reason) {
 }
 
 export function principalFailureMessage(error) {
+  if (error?.code === 'ECONNREFUSED') return { reason: 'not_running', message: principalNotRunningMessage }
   if (['AUTH_DISABLED', 'auth_disabled', 'agents_off', 'AGENTS_OFF', 'expired', 'EXPIRED', 'connection_limit', 'audit_unavailable'].includes(error?.code)) {
     return { reason: error.code, message: refusedMessage(error.code) }
   }

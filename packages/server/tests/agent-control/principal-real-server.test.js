@@ -9,7 +9,7 @@
 import { describe, it, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
@@ -24,6 +24,8 @@ import { PrincipalStore, buildPrincipalEntry, hashPrincipalToken } from '../../s
 import { writePrincipalTokenFile } from '../../src/principal-token-file.js'
 import { PRINCIPAL_TOKEN_PREFIX } from '../../src/principal-token.js'
 import { randomBytes } from 'node:crypto'
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
+import { fileURLToPath } from 'node:url'
 
 class EncryptedWsServer extends _WsServer {
   constructor(opts = {}) { super({ localhostBypass: false, ...opts }) }
@@ -76,7 +78,7 @@ describe('agent-control --principal over a real encrypted server', { skip: proce
     assert.deepEqual(failures, [], 'no principal journal write failed, teardown included')
   })
 
-  async function boot({ authRequired = true, noEncrypt = false } = {}) {
+  async function boot({ authRequired = true, noEncrypt = false, sessions = SESSIONS, grantedIds = ['sess-1', 'sess-2'] } = {}) {
     // Capture the MCP layer's stderr (console.error) so the token check covers logs too.
     stderrLines = []
     const original = console.error
@@ -88,14 +90,14 @@ describe('agent-control --principal over a real encrypted server', { skip: proce
     const store = new PrincipalStore({ path: fixture.path })
     store.refresh()
     const token = PRINCIPAL_TOKEN_PREFIX + randomBytes(32).toString('base64url')
-    const built = buildPrincipalEntry({ label: 'indi', scope: 'observe', constraints: { sessionIds: ['sess-1', 'sess-2'] } }, { tokenHash: hashPrincipalToken(token), principalId: 'pr-1', now: store.nextStamp() })
+    const built = buildPrincipalEntry({ label: 'indi', scope: 'observe', constraints: { sessionIds: grantedIds } }, { tokenHash: hashPrincipalToken(token), principalId: 'pr-1', now: store.nextStamp() })
     assert.equal(built.ok, true)
     const tokenFile = writePrincipalTokenFile(fixture.dir, 'indi', token, store)
     assert.equal(store.grant(built.entry).ok, true)
     const journalDir = mkdtempSync(join(tmpdir(), 'chroxy-principal-mcp-journal-'))
     tempDirs.push(() => rmSync(journalDir, { recursive: true, force: true }))
     const journal = new PrincipalJournal({ dir: journalDir, timers: { setTimeout: () => null, clearTimeout: () => {} } })
-    const { manager } = createMockSessionManager(SESSIONS)
+    const { manager, sessionsMap } = createMockSessionManager(sessions)
     server = new EncryptedWsServer({ port: 0, apiToken: PRIMARY, sessionManager: manager, authRequired, noEncrypt, principalStore: store, principalJournal: journal })
     server.start('127.0.0.1')
     await once(server.httpServer, 'listening')
@@ -122,7 +124,7 @@ describe('agent-control --principal over a real encrypted server', { skip: proce
       results.push(r)
       return r
     }
-    return { token, store, call, results, sdk, clientManager }
+    return { token, tokenFile, port, store, call, results, sdk, clientManager, manager, sessionsMap }
   }
 
   const say = (sid, n) => server._broadcastToSession(sid, { type: 'message', messageType: 'response', content: `m${n}` })
@@ -182,21 +184,180 @@ describe('agent-control --principal over a real encrypted server', { skip: proce
     assert.equal(everything.includes(PRIMARY), false, 'the primary token never appears either')
   })
 
-  it('validates the complete wait session list before an early page fills the limit', async () => {
+  it('reports unavailable explicit ids without distinguishing missing from ungranted and reads the rest', async () => {
     const { call } = await boot()
     say('sess-1', 1)
     for (const timeoutMs of [0, 1000]) {
       for (const deniedId of ['sess-3', 'nonexistent']) {
         const reply = await call('chroxy_wait_events', { sessionIds: ['sess-1', deniedId], timeoutMs, limit: 1 })
-        assert.equal(reply.isError, true, 'a full first page cannot hide an ungranted or missing id')
-        assert.equal(reply.structuredContent.code, 'scope_denied')
+        assert.equal(reply.isError, undefined)
+        assert.deepEqual(reply.structuredContent.unavailable, [deniedId])
+        assert.deepEqual(reply.structuredContent.sessionIds, ['sess-1'])
+        assert.equal(reply.structuredContent.events.length, 1)
       }
     }
     const allowed = await call('chroxy_wait_events', { sessionIds: ['sess-1', 'sess-2'], timeoutMs: 0, limit: 1 })
     assert.equal(allowed.isError, undefined)
     assert.equal(allowed.structuredContent.events.length, 1)
-    assert.equal(allowed.structuredContent.more, true)
+    assert.equal(allowed.structuredContent.more, false)
     assert.equal(server._principalSubscriptions.size, 0)
+  })
+
+  it('drops a disappeared session cursor from an implicit wait and continues visible sessions', async () => {
+    const { call, sessionsMap } = await boot()
+    const first = await call('chroxy_wait_events', { timeoutMs: 0 })
+    sessionsMap.delete('sess-1')
+    say('sess-2', 1)
+    const next = await call('chroxy_wait_events', { cursors: first.structuredContent.cursors, timeoutMs: 0 })
+    assert.equal(next.isError, undefined)
+    assert.deepEqual(next.structuredContent.unavailable, ['sess-1'])
+    assert.deepEqual(next.structuredContent.sessionIds, ['sess-2'])
+    assert.deepEqual(next.structuredContent.events.map(e => e.sessionId), ['sess-2'])
+    assert.equal(next.structuredContent.cursors.length, 1)
+  })
+
+  it('prioritizes existing cursors across the 32-session window when roster order changes', async () => {
+    const sessions = Array.from({ length: 40 }, (_, i) => ({ id: `s${i}`, name: `Session ${i}`, cwd: '/tmp/project' }))
+    const { call, manager } = await boot({ sessions, grantedIds: sessions.map(s => s.id) })
+    const first = await call('chroxy_wait_events', { timeoutMs: 0 })
+    const ids = first.structuredContent.sessionIds
+    assert.equal(ids.length, 32)
+    assert.equal(first.structuredContent.sessionsTruncated, true)
+    manager.listSessionIds = () => sessions.map(s => s.id).reverse()
+    say('s0', 1)
+    const next = await call('chroxy_wait_events', { cursors: first.structuredContent.cursors, timeoutMs: 0 })
+    assert.equal(next.isError, undefined)
+    assert.deepEqual(next.structuredContent.sessionIds, ids)
+    assert.equal(next.structuredContent.sessionsTruncated, true)
+    assert.deepEqual(next.structuredContent.events.map(e => e.sessionId), ['s0'])
+  })
+
+  it('shares pages fairly so a continuously busy first session cannot hide another session or permission request', async () => {
+    const { call } = await boot()
+    let cursors
+    for (let round = 0; round < 3; round++) {
+      for (let n = 0; n < 60; n++) say('sess-1', round * 60 + n)
+      if (round === 1) server._broadcastToSession('sess-2', { type: 'permission_request', requestId: 'permission-fixture', tool: 'Read', description: 'Needs an answer' })
+      else say('sess-2', round)
+      const reply = await call('chroxy_wait_events', { timeoutMs: 0, limit: 50, ...(cursors ? { cursors } : {}) })
+      assert.equal(reply.isError, undefined)
+      const result = reply.structuredContent
+      assert.ok(result.events.some(e => e.sessionId === 'sess-2'), 'the second session arrives in this call')
+      if (round === 1) assert.ok(result.events.some(e => e.eventType === 'permission_request'))
+      assert.ok(result.events.length <= 50)
+      assert.equal(result.more, true)
+      cursors = result.cursors
+    }
+  })
+
+  it('rotates a limit smaller than the session count without skipping or advancing unreturned events', async () => {
+    const { call } = await boot()
+    say('sess-1', 1)
+    say('sess-2', 1)
+    const first = await call('chroxy_wait_events', { timeoutMs: 0, limit: 1 })
+    assert.deepEqual(first.structuredContent.events.map(e => e.sessionId), ['sess-1'])
+    assert.equal(first.structuredContent.more, true)
+    say('sess-1', 2)
+    const second = await call('chroxy_wait_events', { timeoutMs: 0, limit: 1, cursors: first.structuredContent.cursors })
+    assert.deepEqual(second.structuredContent.events.map(e => e.sessionId), ['sess-2'])
+    assert.equal(second.structuredContent.more, true)
+    const third = await call('chroxy_wait_events', { timeoutMs: 0, limit: 1, cursors: second.structuredContent.cursors })
+    assert.deepEqual(third.structuredContent.events.map(e => [e.sessionId, e.data.content]), [['sess-1', 'm2']])
+  })
+
+  function fillMessageLimit(windowMs = 60_000) {
+    server._principalRateLimiter._windowMs = windowMs
+    server._principalRateLimiter._clients.set('pr-1', Array.from({ length: 120 }, () => Date.now()))
+  }
+
+  it('settles every outstanding principal request immediately on the real uncorrelated rate limit response', async () => {
+    const { call, clientManager } = await boot()
+    await call('chroxy_list_sessions')
+    const client = await clientManager.get()
+    fillMessageLimit()
+    const results = await Promise.allSettled([1, 2].map(() => client.request('principal_sessions_snapshot', {}, { replyType: 'principal_sessions_snapshot_result', timeoutMs: 500 })))
+    for (const result of results) {
+      assert.equal(result.status, 'rejected')
+      assert.equal(result.reason.code, 'RATE_LIMITED', 'not a later TIMEOUT')
+      assert.ok(result.reason.retryAfterMs > 0)
+    }
+    const reply = await call('chroxy_list_sessions')
+    assert.equal(reply.structuredContent.code, 'RATE_LIMITED')
+    assert.ok(reply.structuredContent.retryAfterMs > 0)
+    assert.equal(client._pendingRequests.size, 0)
+  })
+
+  for (const retry of [true, false]) it(`ends a rate-limited unsubscribe by ${retry ? 'retrying after the limit' : 'closing within the call budget'}`, async () => {
+    const { call, clientManager } = await boot()
+    await call('chroxy_list_sessions')
+    const client = await clientManager.get()
+    let unsubscribes = 0
+    const handle = server._handleMessage.bind(server)
+    server._handleMessage = (ws, msg) => { if (msg.type === 'principal_unsubscribe') unsubscribes++; return handle(ws, msg) }
+    client.on('message', msg => {
+      if (msg.type === 'principal_events_page' && msg.events?.length) fillMessageLimit(retry ? 150 : 60_000)
+    })
+    const waiting = call('chroxy_wait_events', { sessionIds: ['sess-1'], timeoutMs: 1000 })
+    const deadline = Date.now() + 3000
+    while (!server._principalSubscriptions.size && Date.now() < deadline) await delay(5)
+    assert.equal(server._principalSubscriptions.size, 1)
+    say('sess-1', 1)
+    const reply = await waiting
+    assert.equal(reply.isError, undefined)
+    while (server._principalSubscriptions.size && Date.now() < deadline) await delay(5)
+    assert.equal(server._principalSubscriptions.size, 0, 'cleanup is observed on the server')
+    assert.ok(unsubscribes >= (retry ? 2 : 1))
+    assert.equal(client.state, retry ? 'ready' : 'closed')
+  })
+
+  for (const count of [1, 8, 32]) it(`measures steady one-event waits over ${count} sessions without re-reading idle sessions`, async () => {
+    const sessions = Array.from({ length: count }, (_, i) => ({ id: `s${i}`, name: `Session ${i}`, cwd: '/tmp/project' }))
+    const { call } = await boot({ sessions, grantedIds: sessions.map(s => s.id) })
+    const first = await call('chroxy_wait_events', { timeoutMs: 0 })
+    assert.equal(first.isError, undefined)
+    let cursors = first.structuredContent.cursors
+    const frames = []
+    const handle = server._handleMessage.bind(server)
+    server._handleMessage = (ws, msg) => { frames.push(msg.type); return handle(ws, msg) }
+    const measured = []
+    for (let round = 0; round < (count === 8 ? 20 : 3); round++) {
+      const start = frames.length
+      const waiting = call('chroxy_wait_events', { cursors, timeoutMs: 1000 })
+      const deadline = Date.now() + 3000
+      while (server._principalSubscriptions.size !== count && Date.now() < deadline) await delay(5)
+      assert.equal(server._principalSubscriptions.size, count)
+      say(`s${round % count}`, round)
+      const reply = await waiting
+      assert.equal(reply.isError, undefined, JSON.stringify(reply.structuredContent).slice(0, 150))
+      assert.equal(reply.structuredContent.events.length, 1)
+      cursors = reply.structuredContent.cursors
+      const sent = frames.slice(start)
+      measured.push(sent.length)
+      assert.equal(sent.filter(type => type === 'principal_events_read').length, 1)
+    }
+    assert.ok(measured.every(n => n === 5), `messages per call: ${measured}`)
+    if (count === 8) assert.ok(frames.length < 120, 'twenty waits in one rate window stay under 120 messages')
+    process.stdout.write(`# Watch measurement: ${count} sessions, ${measured.join(',')} outbound messages per call (roster, subscribe, one read, unsubscribe, cleanup fence)\n`)
+  })
+
+  it('a stdio host started without a daemon discovers it on a later call', async () => {
+    const { tokenFile, port } = await boot()
+    const dir = mkdtempSync(join(tmpdir(), 'chroxy-watch-late-daemon-'))
+    tempDirs.push(() => rmSync(dir, { recursive: true, force: true }))
+    const env = { ...process.env, CHROXY_CONFIG_DIR: dir, CHROXY_AGENT_TOKEN_FILE: '' }
+    delete env.CHROXY_AGENT_CONTROL_URL
+    const cli = fileURLToPath(new URL('../../src/cli.js', import.meta.url))
+    const transport = new StdioClientTransport({ command: process.execPath,
+      args: [cli, 'agent-control', '--stdio', '--principal', '--token-file', tokenFile], env, stderr: 'pipe' })
+    const sdk = new Client({ name: 'late-daemon', version: '1' })
+    clientClosers.push(async () => { await sdk.close(); await transport.close() })
+    await sdk.connect(transport)
+    const missing = await sdk.callTool({ name: 'chroxy_list_sessions', arguments: {} })
+    assert.equal(missing.structuredContent.code, 'not_running')
+    writeFileSync(join(dir, 'connection.json'), JSON.stringify({ port, pid: process.pid }))
+    const found = await sdk.callTool({ name: 'chroxy_list_sessions', arguments: {} })
+    assert.equal(found.isError, undefined)
+    assert.equal(found.structuredContent.sessions.length, 2)
   })
 
   for (const noEncrypt of [false, true]) it(`refuses a server without sign-in even for daemon info, noEncrypt=${noEncrypt}`, async () => {

@@ -31,7 +31,7 @@ For a client with a JSON MCP configuration:
 }
 ```
 
-`CHROXY_AGENT_TOKEN_FILE` can name the file instead. If it and `--token-file`
+`CHROXY_AGENT_TOKEN_FILE` can name the file instead (an empty value is unset). If it and `--token-file`
 name different files, startup is refused. This mode uses the existing sign-in
 file reader and connects to this machine's local daemon, using the same address
 lookup as `chroxy agent check`. Use `--port <port>` if no local port was recorded.
@@ -39,6 +39,9 @@ Remove `--url` and `CHROXY_AGENT_CONTROL_URL`; URL overrides are refused.
 It never uses the host token or `CHROXY_AGENT_CONTROL_TOKEN`, including when the
 file is missing, unsafe, expired or revoked. Windows gives the same refusal as
 sign-in creation, which is unsupported there.
+The MCP host can start before Chroxy is running; calls report that it is not
+running and retry the local lookup on the next call. A missing token file may
+mean the sign-in was revoked; unsafe or malformed files refuse startup.
 
 The five tools are `chroxy_list_sessions`, `chroxy_get_events`,
 `chroxy_pending_permissions`, `chroxy_wait_events` and `chroxy_daemon_info`.
@@ -51,6 +54,12 @@ Pass a returned opaque cursor back unchanged to read newer events.
 (65 seconds for the whole call, including reads). Only one wait runs per
 connection, and its subscription ends on every exit. Gaps mean some events
 could not be served; an empty result or timeout never means the work finished.
+The daemon allows up to 120 messages per minute per sign-in including burst allowance; `RATE_LIMITED` includes `retryAfterMs`, and cleanup retries within the call budget or closes the connection to end its subscription.
+Unavailable caller-supplied session ids are listed in `unavailable` without
+distinguishing missing sessions from sessions outside the grant. When ids are
+omitted, previous cursors take priority for the 32 places; `sessionsTruncated`
+says when visible sessions were left out. The event limit is shared across
+sessions so one busy session cannot consume every other session's share.
 
 Watch guides agents that follow the rules. It does not contain a program
 running as the same user, which can read the host's credentials. Use a separate

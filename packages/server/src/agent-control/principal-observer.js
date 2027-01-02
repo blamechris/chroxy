@@ -116,6 +116,7 @@ export class PrincipalObserver {
     this._client = client
     this._now = now
     this._waiting = false
+    this._fairOffset = 0
   }
 
   /** The client's bounded daemon metadata (shared `chroxy_daemon_info` tool). */
@@ -217,9 +218,16 @@ export class PrincipalObserver {
       throw Object.assign(new Error('another chroxy_wait_events call is already waiting on this connection; wait for it to return'), { code: 'WAIT_IN_PROGRESS' })
     }
     this._waiting = true
+    // The MCP budget can expire while cleanup itself is awaiting its fence.
+    // Close synchronously on abort so the outer budget cannot leave a live
+    // subscription behind while this coroutine finishes unwinding.
+    const onAbort = () => { void this._client.close() }
+    signal?.addEventListener('abort', onAbort, { once: true })
+    if (signal?.aborted) onAbort()
     try {
       return await this._wait(opts, timeoutMs, limit, signal, startedAt)
     } finally {
+      signal?.removeEventListener('abort', onAbort)
       this._waiting = false
     }
   }
@@ -237,35 +245,42 @@ export class PrincipalObserver {
       return { timeoutMs: Math.min(left, REQUEST_CEILING_MS), signal }
     }
 
-    let sessionIds = opts.sessionIds
-    let sessionsTruncated = false
-    if (!sessionIds) {
-      const roster = await this.sessionsSnapshot(undefined, budget())
-      const ids = roster.sessions.map((s) => s.sessionId).filter((id) => typeof id === 'string')
-      sessionsTruncated = roster.truncated || ids.length > MAX_SESSION_IDS
-      sessionIds = ids.slice(0, MAX_SESSION_IDS)
-    }
-    const extras = sessionsTruncated ? { sessionsTruncated } : {}
-    if (sessionIds.length === 0) {
-      return { sessionIds: [], events: [], cursors: [], gaps: [], more: false, timedOut: false, ...extras }
-    }
-    if (new Set(sessionIds).size !== sessionIds.length) throw new ObserverArgumentError('sessionIds must not repeat')
-
-    /** @type {Map<string, object|undefined>} */
-    const cursors = new Map(sessionIds.map((id) => [id, undefined]))
-    const given = new Set()
+    if (opts.sessionIds && new Set(opts.sessionIds).size !== opts.sessionIds.length) throw new ObserverArgumentError('sessionIds must not repeat')
+    const given = new Map()
     for (const raw of opts.cursors ?? []) {
       const c = decodeCursor(raw)
       if (!c) throw new ObserverArgumentError('a cursor is not a cursor this tool issued')
-      if (!cursors.has(c.sessionId)) throw new ObserverArgumentError('a cursor names a session that is not in sessionIds')
+      if (opts.sessionIds && !opts.sessionIds.includes(c.sessionId)) throw new ObserverArgumentError('a cursor names a session that is not in sessionIds')
       if (given.has(c.sessionId)) throw new ObserverArgumentError('at most one cursor per session')
-      given.add(c.sessionId)
-      cursors.set(c.sessionId, c)
+      given.set(c.sessionId, c)
     }
-
-    // Validate every explicit id before the page limit can stop the read loop.
-    // The daemon owns the all-or-nothing scope check, including nonexistent ids.
-    if (opts.sessionIds) await this.sessionsSnapshot(sessionIds, budget())
+    // The unfiltered roster reveals only visible sessions. Compare only ids the
+    // caller supplied; unavailable never distinguishes missing from ungranted.
+    const roster = await this.sessionsSnapshot(undefined, budget())
+    const visible = new Set(roster.sessions.map(s => s.sessionId).filter(id => typeof id === 'string'))
+    const requested = opts.sessionIds || [...given.keys()]
+    // The roster itself is capped at 100. Probe caller-supplied ids beyond that
+    // window individually, without allowing one unavailable id to refuse the rest.
+    if (roster.truncated) for (const sid of requested) {
+      if (visible.has(sid)) continue
+      try {
+        const checked = await this.sessionsSnapshot([sid], budget())
+        if (checked.sessions.some(s => s.sessionId === sid)) visible.add(sid)
+      } catch (err) { if (err.code !== 'scope_denied') throw err }
+    }
+    const unavailable = requested.filter(id => !visible.has(id))
+    const candidates = opts.sessionIds
+      ? opts.sessionIds.filter(id => visible.has(id))
+      : [...new Set([...given.keys()].filter(id => visible.has(id)).concat([...visible]))]
+    const sessionIds = candidates.slice(0, MAX_SESSION_IDS)
+    const extras = {
+      ...(unavailable.length ? { unavailable } : {}),
+      ...(!opts.sessionIds && (roster.truncated || candidates.length > MAX_SESSION_IDS) ? { sessionsTruncated: true } : {}),
+    }
+    const cursors = new Map(sessionIds.map(id => [id, given.get(id)]))
+    if (sessionIds.length === 0) {
+      return { sessionIds, events: [], cursors: [], gaps: [], more: false, timedOut: false, ...extras }
+    }
 
     // Gaps the daemon reports for THIS call's subscription (frames, and the subscribe
     // reply), recorded for the subscription's whole life by a persistent listener, not
@@ -294,17 +309,21 @@ export class PrincipalObserver {
     }
     const hasCaptured = () => endedGaps.size > 0 || otherGaps.length > 0
 
-    const readAll = async () => {
+    const readAll = async (targets = sessionIds) => {
       const events = []
       const pageGaps = []
       let more = false
-      let room = limit
-      for (const sid of sessionIds) {
+      const active = targets.filter(sid => !endedGaps.has(sid))
+      const offset = this._fairOffset++ % (active.length || 1)
+      for (const [index, sid] of active.entries()) {
         if (endedGaps.has(sid)) continue
-        if (room <= 0) { more = true; break }
+        // Reserve a share for EVERY session, including permission requests behind
+        // a busy first session. Even limit < session count reads each once; pages
+        // that do not fit are left at the old cursor and explicitly report more.
+        const share = Math.floor(limit / active.length) + ((index - offset + active.length) % active.length < limit % active.length ? 1 : 0)
         let page
         try {
-          page = await this._readPage(sid, cursors.get(sid), Math.min(room, MAX_PAGE_LIMIT), budget())
+          page = await this._readPage(sid, cursors.get(sid), Math.max(1, share), budget())
         } catch (err) {
           // The daemon ended this session's subscription while the read was in
           // flight (removed, or no longer granted), so the read was refused for that
@@ -313,9 +332,10 @@ export class PrincipalObserver {
           if (endedGaps.has(sid) && err?.code === 'scope_denied') continue
           throw err
         }
-        if (page._daemonCursor) cursors.set(sid, page._daemonCursor)
-        events.push(...page.events)
-        room -= page.events.length
+        if (share > 0 || page.events.length === 0) {
+          if (page._daemonCursor) cursors.set(sid, page._daemonCursor)
+          events.push(...page.events)
+        } else if (page.events.length) more = true
         if (page.more) more = true
         if (page.gap) pageGaps.push({ sessionId: sid, ...page.gap })
       }
@@ -338,9 +358,15 @@ export class PrincipalObserver {
     }
     const isNews = (r) => r.events.length > 0 || r.gaps.length > 0
 
-    // Read first: anything already past the cursors returns at once, no subscription.
-    let result = await readAll()
-    if (isNews(result) || now() >= deadline) return { ...result, timedOut: !isNews(result) }
+    // Bootstrap missing cursors, or perform an explicit zero-time read. Subsequent
+    // waits use the subscribe ack's heads instead of N speculative empty reads.
+    let result
+    if (timeoutMs === 0 || [...cursors.values()].some(c => !c)) {
+      result = await readAll()
+      if (isNews(result) || now() >= deadline) return { ...result, timedOut: !isNews(result) }
+    } else {
+      result = { sessionIds, events: [], cursors: [...cursors.values()].map(encodeCursor), gaps: [], more: false, ...extras }
+    }
 
     const idSet = new Set(sessionIds)
     const subscribeId = randomUUID()
@@ -349,7 +375,17 @@ export class PrincipalObserver {
     // subscription on this connection can never ring this call's bell or be captured.
     const ours = (msg) => msg?.requestId === subscribeId && idSet.has(msg?.sessionId)
     const rings = (msg) => (msg?.type === 'principal_event' || msg?.type === 'principal_gap') && ours(msg)
-    const onFrame = (msg) => { if (msg?.type === 'principal_gap' && ours(msg)) capture(msg.sessionId, msg) }
+    const dirty = new Set()
+    const onFrame = (msg) => {
+      if (!rings(msg)) return
+      dirty.add(msg.sessionId)
+      if (msg.type === 'principal_gap') capture(msg.sessionId, msg)
+    }
+    const readDirty = () => {
+      const targets = sessionIds.filter(sid => dirty.has(sid))
+      for (const sid of targets) dirty.delete(sid)
+      return readAll(targets)
+    }
     const arm = () => {
       const b = this._client.waitForMessage(rings, Math.max(0, deadline - now()), { signal })
       // A teardown rejects the bell at once, possibly while this call is still
@@ -378,18 +414,21 @@ export class PrincipalObserver {
       // A subscribe-time gap (an evicted or unknown cursor) is news by itself, as is
       // any gap frame captured while the ack was in flight.
       for (const s of Array.isArray(reply.sessions) ? reply.sessions : []) {
-        if (s && idSet.has(s.sessionId) && s.gap) capture(s.sessionId, s.gap)
+        if (!s || !idSet.has(s.sessionId)) continue
+        if (s.gap) capture(s.sessionId, s.gap)
+        const cursor = cursors.get(s.sessionId)
+        if (s.gap || !cursor || s.journalId !== cursor.journalId || s.headSeq !== cursor.seq) dirty.add(s.sessionId)
       }
-      if (hasCaptured()) {
-        result = await readAll()
-        return { ...result, timedOut: false }
+      if (dirty.size || hasCaptured()) {
+        result = await readDirty()
+        if (isNews(result)) return { ...result, timedOut: false }
       }
       for (;;) {
         const msg = await bell.promise
         if (msg === null) {
           // Defensive: a gap captured but not yet reported is still news.
           if (hasCaptured()) {
-            result = await readAll()
+            result = await readDirty()
             return { ...result, timedOut: false }
           }
           return { ...result, timedOut: true }
@@ -398,7 +437,7 @@ export class PrincipalObserver {
         // new bell, and the read itself covers everything before it. Gap frames are
         // recorded by `onFrame`, not here, so they cannot be lost between bells.
         bell = arm()
-        result = await readAll()
+        result = await readDirty()
         if (isNews(result)) return { ...result, timedOut: false }
         if (now() >= deadline) return { ...result, timedOut: true }
       }
@@ -408,7 +447,7 @@ export class PrincipalObserver {
       if (attempted && this._client.state === 'ready') {
         // principal_unsubscribe has no reply frame. If the connection is going away
         // the daemon drops the subscription with the socket.
-        try { this._client.notify('principal_unsubscribe', { sessionIds }) } catch { /* closing */ }
+        await this._client.unsubscribePrincipal(sessionIds, Math.max(0, ceiling - now()))
       }
     }
   }
