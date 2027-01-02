@@ -1,0 +1,4 @@
+export const DAEMON_EXIT_LOCKED = 75
+export const DAEMON_EXIT_UNSUPPORTED = 78
+export const DAEMON_EXIT_LOCK_ERROR = 74
+export const DAEMON_EXIT_LOCK_LOST = 70

@@ -43,6 +43,7 @@ class TestSupervisor extends Supervisor {
     this._mockChildren = []
     this._exitCalled = null
     this._rollbackResult = false
+    this._preflight = async () => ({ ok: true })
   }
 
   _fork(_script, _args, _opts) {
@@ -106,6 +107,8 @@ describe('Supervisor rollback circuit breaker', () => {
   afterEach(() => {
     for (const s of supervisors) {
       s._shuttingDown = true
+      clearTimeout(s._deployAttempt?.stableTimer)
+      s._legacyDiscoveryWatcher?.()
       if (s._heartbeatInterval) clearInterval(s._heartbeatInterval)
       if (s._restartTimer) clearTimeout(s._restartTimer)
       s._stopStandbyServer()
@@ -130,10 +133,13 @@ describe('Supervisor rollback circuit breaker', () => {
     const { supervisor } = setup()
     await supervisor.start()
 
-    // Simulate deploy trigger (SIGUSR2 sets this timestamp)
-    supervisor._lastDeployTimestamp = Date.now()
+    // Accept a deploy and retire its old child.
+    supervisor.lastChild.simulateReady()
+    await supervisor.restartChild()
+    supervisor.lastChild.simulateExit(0, 'SIGTERM')
+    supervisor.startChild()
 
-    // Simulate 3 rapid crashes within the deploy crash window (MAX_DEPLOY_FAILURES = 3)
+    // Simulate 3 replacement crashes during validation (MAX_DEPLOY_FAILURES = 3)
     // Rollback is configured to fail
     supervisor._rollbackResult = false
 
@@ -144,7 +150,7 @@ describe('Supervisor rollback circuit breaker', () => {
         // After first two crashes, supervisor restarts child — wait for timer
         await new Promise(r => setTimeout(r, 50))
         // Manually trigger startChild since timers may not fire in test
-        if (!supervisor._shuttingDown && !supervisor.lastChild) {
+        if (!supervisor._shuttingDown && !supervisor._child) {
           supervisor.startChild()
         }
       }
@@ -157,16 +163,19 @@ describe('Supervisor rollback circuit breaker', () => {
     const { supervisor } = setup()
     await supervisor.start()
 
-    supervisor._lastDeployTimestamp = Date.now()
+    supervisor.lastChild.simulateReady()
+    await supervisor.restartChild()
+    supervisor.lastChild.simulateExit(0, 'SIGTERM')
+    supervisor.startChild()
     supervisor._rollbackResult = true
 
-    // Simulate 3 rapid crashes to trigger rollback
+    // Simulate 3 replacement crashes to trigger rollback
     for (let i = 0; i < 3; i++) {
       const child = supervisor.lastChild
       child.simulateExit(1)
       if (i < 2) {
         await new Promise(r => setTimeout(r, 50))
-        if (!supervisor._shuttingDown && !supervisor.lastChild) {
+        if (!supervisor._shuttingDown && !supervisor._child) {
           supervisor.startChild()
         }
       }
@@ -174,7 +183,7 @@ describe('Supervisor rollback circuit breaker', () => {
 
     assert.strictEqual(supervisor._exitCalled, null, 'process.exit should NOT be called when rollback succeeds')
     // After successful rollback, deploy failure count is reset
-    assert.strictEqual(supervisor._deployFailureCount, 0, 'deploy failure count should be reset after successful rollback')
+    assert.strictEqual(supervisor._deployAttempt, null, 'deploy failure count should be reset after successful rollback')
     // A restart timer should be scheduled (startChild via setTimeout(2000))
     assert.ok(supervisor._restartTimer !== null, 'a restart timer should be scheduled after successful rollback')
     assert.strictEqual(supervisor._restartDelayMs, 2000, 'restart delay should be 2000ms after rollback')
