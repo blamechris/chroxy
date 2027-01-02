@@ -178,42 +178,44 @@ function wakeViaTurnInput(session, text, { clientMessageId, admitAtFlush, onAdmi
     ...(typeof admitAtFlush === 'function' ? { admitAtFlush } : {}),
     onInputAdmission,
   }
-  let result
-  try {
-    // #10116: through the one claim-and-attach path every input takes. A wake that is the
-    // first input a continued session writes carries the archived transcript (the line
-    // itself is what history and the queue mirror show); one that queues claims it at its
-    // flush. A transcript that cannot be claimed (another input's claim is open, or the
-    // claim could not be recorded durably) does not hold the wake back: it is sent as
-    // before, without it, and the transcript stays owed to that other input or the next.
-    try {
-      result = sendWithContinuationSeed({
-        sessionManager: seedSource?.sessionManager,
-        sessionId: seedSource?.sessionId,
-        session,
-        text: line,
-        sendOptions,
-        plainIfUnclaimable: true,
-      }).result
-    } catch (err) {
-      if (!thrownBeforeDispatch(err)) throw err
-      // #10119: the text with the transcript could not be built (nothing was sent, and the
-      // claim was returned). A wake is never held back over the seed: send it plain.
-      log.warn(`wake continuation-seed text failed to build; sending without it: ${err?.message || err}`)
-      result = sendWithContinuationSeed({ session, text: line, sendOptions }).result
+  const stopGeneration = session._inputStopGen
+  const finish = (sent) => {
+    if (sent.refused) {
+      onInputAdmission(sent.refused)
+      return outcome ?? 'rejected'
     }
-  } catch (err) {
+    const result = sent.result
+    if (result && typeof result.catch === 'function') {
+      result.catch((err) => log.error(`wake sendMessage rejected: ${err?.message || err}`))
+    }
+    return outcome ?? 'pending'
+  }
+  const failed = (err) => {
+    if (thrownBeforeDispatch(err)) {
+      log.warn(`wake continuation-seed text failed to build; sending without it: ${err?.message || err}`)
+      try {
+        const plain = sendWithContinuationSeed({ session, text: line, sendOptions, stopGeneration })
+        return plain && typeof plain.then === 'function' ? plain.then(finish, failedPlain) : finish(plain)
+      } catch (plainError) { return failedPlain(plainError) }
+    }
+    return failedPlain(err)
+  }
+  const failedPlain = (err) => {
     log.warn(`wake sendMessage threw: ${err?.message || err}`)
     return outcome ?? 'error'
   }
-  // #5313: a rejecting promise must never escape to process-level
-  // unhandledRejection (which exits the daemon over one session's fault).
-  if (result && typeof result.catch === 'function') {
-    result.catch((err) => {
-      log.error(`wake sendMessage rejected: ${err?.message || err}`)
+  try {
+    const sent = sendWithContinuationSeed({
+      sessionManager: seedSource?.sessionManager,
+      sessionId: seedSource?.sessionId,
+      session,
+      text: line,
+      sendOptions,
+      plainIfUnclaimable: true,
+      stopGeneration,
     })
-  }
-  return outcome ?? 'pending'
+    return sent && typeof sent.then === 'function' ? sent.then(finish, failed) : finish(sent)
+  } catch (err) { return failed(err) }
 }
 
 /**

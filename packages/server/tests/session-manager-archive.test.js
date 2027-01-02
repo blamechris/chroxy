@@ -429,11 +429,11 @@ describe('SessionManager + SessionArchive', () => {
       makeSm()
       const id = '4'.repeat(32)
       park(id)
-      assert.deepEqual(sm.discardFailedRestores({ sessionId: id }), { ok: true, count: 1, kept: 0 })
+      assert.deepEqual((await sm.discardFailedRestores({ sessionId: id })), { ok: true, count: 1, kept: 0 })
       assert.equal(sm._failedRestores.has(id), false)
       const { sessions } = sm.listArchivedSessions()
       assert.deepEqual(sessions.map((s) => [s.sessionId, s.reason]), [[id, 'failed_restore_dismissed']])
-      assert.equal(sm.discardFailedRestores({ sessionId: id }).code, 'FAILED_RESTORE_NOT_FOUND', 'a second dismiss is a no-op')
+      assert.equal((await sm.discardFailedRestores({ sessionId: id })).code, 'FAILED_RESTORE_NOT_FOUND', 'a second dismiss is a no-op')
       assert.equal(sm.listArchivedSessions().sessions.length, 1)
     })
 
@@ -523,39 +523,39 @@ describe('SessionManager + SessionArchive', () => {
       assert.deepEqual(sm.listArchivedSessions().sessions.map((r) => r.reason), ['failed_restore_expired'])
     })
 
-    it('a discard keeps the entry when the archive failed', () => {
+    it('a discard keeps the entry when the archive failed', async () => {
       makeSm()
       breakArchive()
       const id = '2'.repeat(32)
       park(id)
 
-      assert.equal(sm.discardFailedRestores({ sessionId: id }).code, 'FAILED_RESTORE_ARCHIVE_FAILED')
+      assert.equal((await sm.discardFailedRestores({ sessionId: id })).code, 'FAILED_RESTORE_ARCHIVE_FAILED')
       assert.equal(sm._failedRestores.has(id), true)
 
       repairArchive()
-      assert.equal(sm.discardFailedRestores({ sessionId: id }).ok, true)
+      assert.equal((await sm.discardFailedRestores({ sessionId: id })).ok, true)
       assert.equal(sm._failedRestores.has(id), false)
       assert.equal(sm.listArchivedSessions().sessions.length, 1)
     })
 
-    it('a store that THROWS (not just reports failed) also keeps the source', () => {
+    it('a store that THROWS (not just reports failed) also keeps the source', async () => {
       makeSm({ sessionArchiveStore: { archiveOutcome() { throw new Error('boom') }, retentionPolicy: () => ({}), list: () => [], prune() {} } })
       const id = '6'.repeat(32)
       park(id, { lastActivityAt: Date.now() - 40 * DAY })
       assert.equal(sm._pruneStaleFailedRestores(Date.now()), 0)
-      assert.equal(sm.discardFailedRestores({ sessionId: id }).code, 'FAILED_RESTORE_ARCHIVE_FAILED')
+      assert.equal((await sm.discardFailedRestores({ sessionId: id })).code, 'FAILED_RESTORE_ARCHIVE_FAILED')
       assert.equal(sm._failedRestores.has(id), true)
     })
 
-    it('a discard keeps an entry with history when archiving is OFF (skipped is no copy), and drops one without', () => {
+    it('a discard keeps an entry with history when archiving is OFF (skipped is no copy), and drops one without', async () => {
       makeSm({ sessionArchive: { enabled: false } })
       const id = '3'.repeat(32)
       park(id)
-      assert.equal(sm.discardFailedRestores({ sessionId: id }).code, 'FAILED_RESTORE_ARCHIVE_SKIPPED')
+      assert.equal((await sm.discardFailedRestores({ sessionId: id })).code, 'FAILED_RESTORE_ARCHIVE_SKIPPED')
       assert.equal(sm._failedRestores.has(id), true)
       const empty = '7'.repeat(32)
       park(empty, { history: [] })
-      assert.deepEqual(sm.discardFailedRestores({ sessionId: empty }), { ok: true, count: 1, kept: 0 })
+      assert.deepEqual((await sm.discardFailedRestores({ sessionId: empty })), { ok: true, count: 1, kept: 0 })
     })
 
     function staleBoot({ ageMs, brokenArchive }) {

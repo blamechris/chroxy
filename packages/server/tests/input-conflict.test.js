@@ -55,6 +55,27 @@ describe('cross-device input echo (#1119)', () => {
       ws = {}
     })
 
+    it('records the user input before a response while its seed consumption write is held', { timeout: 5000 }, async () => {
+      const gate = Promise.withResolvers()
+      const entered = Promise.withResolvers()
+      sessionManager.claimContinuationSeed = () => ({ token: 'held', item: null })
+      sessionManager.settleContinuationSeed = () => { entered.resolve(); return gate.promise }
+      const session = sessionManager.getSession('sess-1').session
+      session.sendMessage = (_prompt, _attachments, options) => {
+        options.onInputAdmission({ status: 'accepted', delivery: 'dispatch_started' })
+      }
+      const handling = handleSessionMessage(ws, client, {
+        type: 'input', data: 'hello', sessionId: 'sess-1', clientMessageId: 'history-order',
+      }, ctx)
+      try {
+        await entered.promise
+        await new Promise(resolve => setImmediate(resolve))
+        assert.equal(ctx._spies.broadcast.callCount, 1, 'the user echo must precede a streamed answer, without waiting for consumption')
+        assert.equal(ctx._spies.broadcast.lastCall[0].type, 'user_input')
+      } finally { gate.resolve() }
+      await handling
+    })
+
     it('broadcasts user_input to other clients after sending message', async () => {
       const msg = { type: 'input', data: 'hello world', sessionId: 'sess-1' }
       await handleSessionMessage(ws, client, msg, ctx)
@@ -187,9 +208,9 @@ describe('cross-device input echo (#1119)', () => {
       ws = {}
     })
 
-    it('broadcasts user_input to other clients after sending message', () => {
+    it('broadcasts user_input to other clients after sending message', async () => {
       const msg = { type: 'input', data: 'cli hello' }
-      handleCliMessage(ws, client, msg, ctx)
+      await handleCliMessage(ws, client, msg, ctx)
 
       assert.equal(ctx._spies.broadcast.callCount, 1)
       const [broadcastMsg, filterFn] = ctx._spies.broadcast.lastCall

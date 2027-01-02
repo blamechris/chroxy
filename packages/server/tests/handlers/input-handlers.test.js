@@ -677,14 +677,14 @@ describe('input-handlers', () => {
     // today's first-writer-becomes-primary behaviour. The legacy primary signal
     // is driven by updatePrimary (which the full server turns into the legacy
     // `primary_changed` + new `session_role` broadcast).
-    it('first input on an UNCLAIMED session adopts the sender as primary (old-client compat)', () => {
+    it('first input on an UNCLAIMED session adopts the sender as primary (old-client compat)', async () => {
       const sessions = new Map()
       const session = createMockSession()
       sessions.set('s1', { session, name: 'S', cwd: '/tmp' })
       const ctx = makeCtx(sessions)
       const client = makeClient({ id: 'first-client', activeSessionId: 's1' })
 
-      inputHandlers.input(makeWs(), client, { data: 'hello' }, ctx)
+      await inputHandlers.input(makeWs(), client, { data: 'hello' }, ctx)
 
       // No conflict error; primary adopted to the sender.
       assert.equal(ctx._sent.filter(m => m.type === 'session_error').length, 0)
@@ -699,7 +699,7 @@ describe('input-handlers', () => {
     // hand-off: the desktop typing into a session the phone drove must own the
     // run it starts, or its mid-run follow-ups hit input_conflict). Sticky
     // ownership applies only to the explicit claim_primary wire path.
-    it('non-primary input on an IDLE session is accepted and adopts primary', () => {
+    it('non-primary input on an IDLE session is accepted and adopts primary', async () => {
       const sessions = new Map()
       const session = createMockSession()
       session.isRunning = false
@@ -708,7 +708,7 @@ describe('input-handlers', () => {
       ctx.transport.claimPrimary('s1', 'owner', { force: true })
       const other = makeClient({ id: 'observer', activeSessionId: 's1' })
 
-      inputHandlers.input(makeWs(), other, { data: 'hello' }, ctx)
+      await inputHandlers.input(makeWs(), other, { data: 'hello' }, ctx)
 
       assert.equal(ctx._sent.filter(m => m.type === 'session_error').length, 0)
       // Accepted idle input adopts primary, so the sender can follow up
@@ -731,14 +731,14 @@ describe('input-handlers', () => {
 
     // Issue #2902: client-sent messageId must be adopted verbatim so sender's
     // optimistic UI entry shares an id with the server's history record.
-    it('adopts a well-formed clientMessageId for recordUserInput + broadcast', () => {
+    it('adopts a well-formed clientMessageId for recordUserInput + broadcast', async () => {
       const sessions = new Map()
       const session = createMockSession()
       sessions.set('s1', { session, name: 'S', cwd: '/tmp' })
       const ctx = makeCtx(sessions)
       const client = makeClient({ activeSessionId: 's1' })
 
-      inputHandlers.input(makeWs(), client, { data: 'hi', clientMessageId: 'user-42-1700000000000' }, ctx)
+      await inputHandlers.input(makeWs(), client, { data: 'hi', clientMessageId: 'user-42-1700000000000' }, ctx)
 
       assert.equal(ctx.sessions.sessionManager.recordUserInput.callCount, 1)
       const [sid, text, id] = ctx.sessions.sessionManager.recordUserInput.lastCall
@@ -750,7 +750,7 @@ describe('input-handlers', () => {
         'echo broadcast must include the same messageId for other clients')
     })
 
-    it('generates a server-side messageId when clientMessageId is missing or invalid', () => {
+    it('generates a server-side messageId when clientMessageId is missing or invalid', async () => {
       const sessions = new Map()
       const session = createMockSession()
       sessions.set('s1', { session, name: 'S', cwd: '/tmp' })
@@ -758,13 +758,13 @@ describe('input-handlers', () => {
       const client = makeClient({ activeSessionId: 's1' })
 
       // Case 1: missing entirely
-      inputHandlers.input(makeWs(), client, { data: 'one' }, ctx)
+      await inputHandlers.input(makeWs(), client, { data: 'one' }, ctx)
       // Case 2: non-string
-      inputHandlers.input(makeWs(), client, { data: 'two', clientMessageId: 42 }, ctx)
+      await inputHandlers.input(makeWs(), client, { data: 'two', clientMessageId: 42 }, ctx)
       // Case 3: wrong charset (e.g. contains space / HTML)
-      inputHandlers.input(makeWs(), client, { data: 'three', clientMessageId: '<script>' }, ctx)
+      await inputHandlers.input(makeWs(), client, { data: 'three', clientMessageId: '<script>' }, ctx)
       // Case 4: too long
-      inputHandlers.input(makeWs(), client, { data: 'four', clientMessageId: 'x'.repeat(200) }, ctx)
+      await inputHandlers.input(makeWs(), client, { data: 'four', clientMessageId: 'x'.repeat(200) }, ctx)
 
       assert.equal(ctx.sessions.sessionManager.recordUserInput.callCount, 4)
       assert.equal(ctx._broadcasts.length, 4)
@@ -785,7 +785,7 @@ describe('input-handlers', () => {
     // placeholders (e.g. the "thinking" message id) must never be adopted —
     // otherwise a malicious/buggy client can clobber another client's
     // streaming-indicator message.
-    it('rejects reserved client-reserved ids and falls back to a generated one', () => {
+    it('rejects reserved client-reserved ids and falls back to a generated one', async () => {
       const sessions = new Map()
       const session = createMockSession()
       sessions.set('s1', { session, name: 'S', cwd: '/tmp' })
@@ -793,7 +793,7 @@ describe('input-handlers', () => {
       const client = makeClient({ activeSessionId: 's1' })
 
       for (const reserved of ['thinking', 'pending', 'queued']) {
-        inputHandlers.input(makeWs(), client, { data: reserved, clientMessageId: reserved }, ctx)
+        await inputHandlers.input(makeWs(), client, { data: reserved, clientMessageId: reserved }, ctx)
       }
 
       assert.equal(ctx._broadcasts.length, 3)

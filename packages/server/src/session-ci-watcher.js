@@ -819,7 +819,11 @@ export class SessionCiWatcher {
       if (refusal === 'orchestrated' && this._subscribeReleases) this._deferWake(sessionId, event, verdict)
       wakeOutcome = refusal
     } else if (this._wakeAgent && this._resolveSession) {
-      wakeOutcome = this._sendWake(sessionId, event)
+      const wake = this._sendWake(sessionId, event)
+      if (wake && typeof wake.then === 'function') {
+        wake.catch((err) => this._log?.warn?.(`ci-watch: wake failed: ${getErrorMessage(err, 'unknown error')}`))
+        wakeOutcome = 'pending'
+      } else wakeOutcome = wake
     }
     this._log?.info?.(`ci-watch: #${event.prNumber} settled ${verdict} for session ${sessionId} (wake: ${wakeOutcome})`)
   }
@@ -874,6 +878,16 @@ export class SessionCiWatcher {
           }
         },
       })
+      if (wakeOutcome && typeof wakeOutcome.then === 'function') {
+        firing = false
+        return wakeOutcome.then((outcome) => {
+          if (outcome === 'injected') countOnce()
+          return outcome
+        }, (err) => {
+          this._log?.warn?.(`ci-watch: agent wake failed for ${sessionId}: ${getErrorMessage(err, 'unknown error')}`)
+          return 'error'
+        })
+      }
       if (wakeOutcome === 'injected') countOnce()
     } catch (err) {
       wakeOutcome = 'error'
@@ -920,7 +934,14 @@ export class SessionCiWatcher {
       const refusal = this._wakeRefusal(sessionId)
       if (refusal === 'orchestrated') continue
       this._dropDeferred(sessionId, prNumber)
-      const outcome = refusal ?? this._sendWake(sessionId, event)
+      let outcome = refusal
+      if (outcome === null) {
+        const wake = this._sendWake(sessionId, event)
+        if (wake && typeof wake.then === 'function') {
+          wake.catch((err) => this._log?.warn?.(`ci-watch: deferred wake failed: ${getErrorMessage(err, 'unknown error')}`))
+          outcome = 'pending'
+        } else outcome = wake
+      }
       this._log?.info?.(`ci-watch: #${prNumber} deferred wake for session ${sessionId} delivered after release (wake: ${outcome})`)
     }
   }

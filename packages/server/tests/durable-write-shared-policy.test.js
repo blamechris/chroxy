@@ -97,6 +97,6 @@ describe('durable-write shared policy (#7054)', () => {
       sites.length, 1,
       `the directory-fsync verdict must live in exactly one place; found ${sites.length}: ${sites.join(', ')}`,
     )
-    assert.match(sites[0], /^platform\.js:/, 'and that place must be the shared helper in platform.js')
+    assert.match(sites[0], /^state-file-writer\.js:/, 'and that place must be the shared helper in state-file-writer.js')
   })
 })

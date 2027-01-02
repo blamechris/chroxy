@@ -135,6 +135,7 @@ class FakeTurnSession extends BaseSession {
   static get capabilities() { return { daemonTurnInput: true } }
   constructor(opts = {}) {
     super({ cwd: '/tmp', ...opts })
+    this._processReady = true
     this.sent = []
   }
   sendMessage(prompt, attachments, sendOptions = {}) {
@@ -415,28 +416,28 @@ describe('wakeSession — a continued session that still owes its archived trans
     return { claims, source: { sessionManager: { claimContinuationSeed: (id) => { claims.push(id); return null } }, sessionId: 's1' } }
   }
 
-  it('claude-tui wakes take the PTY route while a transcript is owed: two back to back are both typed', () => {
+  it('claude-tui wakes take the PTY route while a transcript is owed: two back to back are both typed', async () => {
     const s = tuiSession()
     let sent = 0
     s.sendMessage = () => { sent++ }
     const { claims, source } = owedSource()
-    assert.equal(wakeSession(s, 'CI finished', { turnInput: true, seedSource: source }), 'injected')
-    assert.equal(wakeSession(s, 'you have mail', { seedSource: source }), 'injected')
+    assert.equal(await wakeSession(s, 'CI finished', { turnInput: true, seedSource: source }), 'injected')
+    assert.equal(await wakeSession(s, 'you have mail', { seedSource: source }), 'injected')
     assert.deepEqual(s.writes, ['CI finished\r', 'you have mail\r'])
     assert.equal(sent, 0, 'never through sendMessage')
     assert.deepEqual(claims, [], 'the seed is not claimed: it stays owed to the next input')
   })
 
-  it('a turn-input wake whose seed cannot be claimed is sent plain, as before', () => {
+  it('a turn-input wake whose seed cannot be claimed is sent plain, as before', async () => {
     const s = new FakeTurnSession()
     const sm = { claimContinuationSeed: () => ({ unpersisted: true }) }
-    assert.equal(wakeSession(s, 'ci done', { turnInput: true, seedSource: { sessionManager: sm, sessionId: 's1' } }), 'injected')
+    assert.equal(await wakeSession(s, 'ci done', { turnInput: true, seedSource: { sessionManager: sm, sessionId: 's1' } }), 'injected')
     assert.equal(s.sent.length, 1)
     assert.equal(s.sent[0].prompt, 'ci done')
     assert.equal(s.sent[0].sendOptions.continuationSeed, undefined, 'no seed rides with it')
   })
 
-  it('a turn-input wake whose seeded text fails to build is sent plain, never held back (#10119)', () => {
+  it('a turn-input wake whose seeded text fails to build is sent plain, never held back (#10119)', async () => {
     const s = new FakeTurnSession()
     const settles = []
     const sm = {
@@ -446,7 +447,7 @@ describe('wakeSession — a continued session that still owes its archived trans
     // A seed item whose merge throws while the text with the transcript is built.
     const poisoned = { get kind() { throw new Error('seed text failed to build') } }
     sm.claimContinuationSeed = () => ({ token: 't1', item: poisoned })
-    assert.equal(wakeSession(s, 'ci done', { turnInput: true, seedSource: { sessionManager: sm, sessionId: 's1' } }), 'injected')
+    assert.equal(await wakeSession(s, 'ci done', { turnInput: true, seedSource: { sessionManager: sm, sessionId: 's1' } }), 'injected')
     assert.equal(s.sent.length, 1)
     assert.equal(s.sent[0].prompt, 'ci done', 'sent without the transcript')
     assert.equal(s.sent[0].sendOptions.continuationSeed, undefined)

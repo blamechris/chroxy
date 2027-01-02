@@ -17,18 +17,26 @@
  *   - a definite rejection, a synchronous throw, or a send that settles with no outcome
  *     at all (nothing was written, #10114): returned to pending, so the next input
  *     carries it.
- * While a claim is unsettled, another input is REFUSED (`continuation_seed_pending`), so
- * nothing can become the first delivered input without the transcript. A claim that
- * cannot be recorded durably refuses the input too (`continuation_seed_unpersisted`).
- * Both refusals are retry-safe and nothing is sent. A daemon wake has nobody to resend it,
+ * Inputs are prepared in one shared lane in arrival order. Providers retain their
+ * existing queue or busy refusal behavior after preparation. A held seed refuses
+ * with `continuation_seed_pending`; an unconfirmed claim refuses with
+ * `continuation_seed_unpersisted`. Both refusals are retry-safe and nothing is sent. A daemon wake has nobody to resend it,
  * so it asks for `plainIfUnclaimable` instead: it is sent without the transcript, as it was
  * before #10116, and the seed stays where it was (with the other input's claim, or owed to
  * the next input). A wake is then never held back or lost over the seed.
  *
  * A session with no seed owed (every session that was not continued, and a continued one
- * once its seed is consumed) costs one map lookup: the text and options pass through.
+ * once its seed is consumed) passes text and options through synchronously when
+ * its lane is empty.
  */
+import { runInputLane } from './input-lane.js'
 import { prepareInputContext } from './input-context.js'
+import { stillAuthorized } from './connection-authority.js'
+
+const cancelledAdmission = () => ({
+  status: 'rejected', delivery: 'not_dispatched', retrySafe: true,
+  reason: 'input_cancelled', message: 'The input was cancelled before it was sent.',
+})
 
 // #8866: the refusal while another input's continuation-seed claim is open. A typed
 // `/model` (#9912) is refused with the same words for the same state.
@@ -89,117 +97,140 @@ export function thrownBeforeDispatch(err) {
  *   after the seed has observed the admission.
  * @param {boolean} [args.plainIfUnclaimable] - a seed that cannot be claimed (now, or at
  *   a queued item's flush) sends the text without it instead of refusing the input.
- * @returns {{ refused: object } | { result: any }} `refused`: nothing was sent, and the
+ * @param {() => boolean} [args.canDispatch] - rechecks caller admission after preparation.
+ * @param {() => void} [args.onSent] - runs as soon as `sendMessage` returns, before the
+ *   provider can answer: the caller's own await resumes later than that. Must not throw.
+ * @returns {Promise<{ refused: object } | { result: any }> | { refused: object } | { result: any }} `refused`: nothing was sent, and the
  *   value is the retry-safe rejection (never with `plainIfUnclaimable`). Otherwise
  *   `result` is what `sendMessage` returned.
  *   A synchronous throw from `sendMessage` propagates, with the claim returned first; a
  *   throw while building the text propagates marked `thrownBeforeDispatch`.
  */
-export function sendWithContinuationSeed({
-  sessionManager,
-  sessionId,
-  session,
-  text,
-  buildText = withSeedContext(text),
-  attachments = [],
-  sendOptions = {},
-  plainIfUnclaimable = false,
+// Preserve synchronous adapters while observing every asynchronous answer immediately.
+const then = (value, next) => value && typeof value.then === 'function' ? value.then(next) : next(value)
+const observe = (value) => {
+  if (value && typeof value.then === 'function') value.then(() => {}, () => {})
+  return value
+}
+
+export function sendWithContinuationSeed(args) {
+  const stopGeneration = args.stopGeneration ?? args.session._inputStopGen
+  const queuedInLane = args.session._inputLane?.active === true
+  return runInputLane(args.session, releaseLane => prepareSeedSend({ ...args, stopGeneration, queuedInLane, releaseLane }))
+}
+
+function prepareSeedSend({
+  sessionManager: sm, sessionId, session, text, buildText = withSeedContext(text),
+  attachments = [], sendOptions = {}, plainIfUnclaimable = false, canDispatch = null,
+  stopGeneration = session._inputStopGen, queuedInLane = false, releaseLane, onSent = null,
 }) {
-  const sm = sessionManager
-  // The claim this input holds right now (at most one), settled exactly once.
+  let plainPrompt
+  try { plainPrompt = buildText(null) } catch (err) { throw notDispatched(err) }
+  const notStopped = () => !session._destroying && session.destroyed !== true
+    && session._inputStopGen === stopGeneration && !sm?._destroying
+    && (typeof sm?.getSession !== 'function' || sm.getSession(sessionId)?.session === session)
+    && stillAuthorized(sendOptions.isAuthorized)
+  const allowed = () => notStopped()
+    && (typeof sendOptions.admitAtFlush !== 'function' || sendOptions.admitAtFlush() === true)
+    && (typeof canDispatch !== 'function' || canDispatch() === true) && notStopped()
+  if (!notStopped() || (queuedInLane && !allowed())) return { refused: cancelledAdmission() }
+  if (!sm?.claimContinuationSeed || sm.hasContinuationSeed?.(sessionId) === false) {
+    if (session._inputLane) session._inputLane.preparing = false
+    try {
+      const result = observe(session.sendMessage(plainPrompt, attachments, sendOptions))
+      onSent?.()
+      return { result }
+    } finally { releaseLane?.() }
+  }
+
   let heldClaim = null
+  let settlement
+  let settlementConsumed
   const settle = (consumed) => {
-    if (!heldClaim) return
+    if (!heldClaim) return settlement
+    settlementConsumed = consumed
     const { token } = heldClaim
     heldClaim = null
-    sm?.settleContinuationSeed?.(sessionId, token, consumed)
-  }
-  // Claim the seed (if one is still owed) and build the text to write: for this call,
-  // and again at a queued item's flush.
-  const claimText = () => {
-    const claim = sm?.claimContinuationSeed?.(sessionId) ?? null
-    if (claim?.busy || claim?.unpersisted) return { refusal: claim.busy ? 'busy' : 'unpersisted' }
-    if (claim) heldClaim = claim
     try {
-      return { text: buildText(claim?.item ?? null) }
-    } catch (err) {
-      settle(false)
-      throw notDispatched(err)
-    }
+      settlement = sm.settleContinuationSeed?.(sessionId, token, consumed)
+      if (settlement && typeof settlement.then === 'function') settlement = settlement.catch(() => false)
+    } catch { settlement = false }
+    return settlement
   }
-
-  let first = claimText()
-  if (first.refusal) {
-    if (!plainIfUnclaimable) return { refused: seedRefusalAdmission(first.refusal) }
-    first = { text: buildText(null) } // no claim held: a plain send, options untouched
+  let cancelled = false
+  const preparations = session._inputPreparations ??= new Set()
+  const cancel = () => { cancelled = true; settle(false) }
+  const endPreparation = () => preparations.delete(cancel)
+  const refused = admission => { endPreparation(); return { admission } }
+  const attach = () => then(settlement, () => {
+    preparations.add(cancel)
+    if (cancelled || !notStopped()) return refused(cancelledAdmission())
+    return then(sm.claimContinuationSeed(sessionId, { onClaim: claim => { heldClaim = claim; if (cancelled) settle(false) } }), (claim) => {
+      if (claim && !claim.busy && !claim.unpersisted) heldClaim = claim
+      if (cancelled || !notStopped()) return then(settle(false), () => refused(cancelledAdmission()))
+      if (claim?.busy || claim?.unpersisted) {
+        endPreparation()
+        return plainIfUnclaimable ? { prompt: plainPrompt } : refused(seedRefusalAdmission(claim.busy ? 'busy' : 'unpersisted'))
+      }
+      try {
+        return {
+          prompt: buildText(claim?.item ?? null),
+          isCurrent: () => !claim || (heldClaim === claim && (!sm.isContinuationSeedClaimCurrent || sm.isContinuationSeedClaimCurrent(sessionId, claim.token, session))),
+          release: () => { endPreparation(); return heldClaim === claim ? settle(false) : settlement },
+          started: endPreparation,
+        }
+      } catch (err) {
+        endPreparation()
+        return then(settle(false), () => { throw notDispatched(err) })
+      }
+    })
+  })
+  let lastRejected = false
+  const callerAdmission = sendOptions.onInputAdmission
+  const options = {
+    ...sendOptions,
+    onInputAdmission: (admission) => {
+      lastRejected = admission?.status === 'rejected' && admission.delivery === 'not_dispatched'
+      if (admission?.status === 'rejected' && admission.delivery === 'not_dispatched') settle(false)
+      else if ((admission?.status === 'accepted' && admission.delivery === 'dispatch_started')
+        || (admission?.status === 'queued' && admission.delivery === 'queued')
+        || (admission?.status === 'uncertain' && admission.delivery === 'unknown')) settle(true)
+      callerAdmission?.(admission)
+    },
+    continuationSeed: { plainPrompt, release: () => settle(false), attach },
   }
-  const firstClaim = heldClaim
-  let options = sendOptions
-  if (firstClaim) {
-    let plainPrompt
-    try {
-      plainPrompt = buildText(null)
-    } catch (err) {
-      settle(false)
-      throw notDispatched(err)
-    }
-    const observe = (admission) => {
-      if (!heldClaim || !admission || typeof admission !== 'object') return
-      if (admission.status === 'rejected' && admission.delivery === 'not_dispatched') settle(false)
-      // `queued` with a claim still held: a provider that queued the text with the seed in
-      // it outside the shared queue (which would have returned the claim). It goes with
-      // that text, so it counts as consumed, as before #10103.
-      else if (
-        (admission.status === 'accepted' && admission.delivery === 'dispatch_started') ||
-        (admission.status === 'queued' && admission.delivery === 'queued') ||
-        (admission.status === 'uncertain' && admission.delivery === 'unknown')
-      ) settle(true)
-    }
-    const callerAdmission = sendOptions.onInputAdmission
-    options = {
-      ...sendOptions,
-      onInputAdmission: (admission) => {
-        observe(admission)
-        if (typeof callerAdmission === 'function') callerAdmission(admission)
-      },
-      continuationSeed: {
-        plainPrompt,
-        release: () => settle(false),
-        attach: () => {
-          const next = claimText()
-          if (next.refusal) {
-            return plainIfUnclaimable ? { prompt: plainPrompt } : { admission: seedRefusalAdmission(next.refusal) }
-          }
-          const claimed = heldClaim
-          // Returns only the claim this attach took, if its send ends with no outcome.
-          return { prompt: next.text, release: () => { if (claimed && heldClaim === claimed) settle(false) } }
-        },
-      },
-    }
-  }
-
-  let result
+  const finishPreparation = endPreparation
+  const failPreparation = (err) => then(settle(false), () => { throw err })
+  let prepared
   try {
-    result = session.sendMessage(first.text, attachments, options)
+    prepared = then(attach(), (dispatch) => {
+      if (dispatch.admission) return { refused: dispatch.admission }
+      if (!allowed() || dispatch.isCurrent?.() === false) {
+        return then(settle(false), () => ({ refused: cancelledAdmission() }))
+      }
+      endPreparation()
+      if (session._inputLane) session._inputLane.preparing = false
+      const firstClaim = heldClaim
+      let result
+      try { result = session.sendMessage(dispatch.prompt, attachments, heldClaim ? options : sendOptions) }
+      catch (err) { return failPreparation(err) }
+      // A refusal can start an awaited release synchronously inside sendMessage.
+      // Observe its returned promise before waiting for that release, even with no claim.
+      observe(result)
+      onSent?.()
+      if (heldClaim !== firstClaim && settlementConsumed !== false) releaseLane?.()
+      if (firstClaim && heldClaim === firstClaim) {
+        const settleFirst = () => heldClaim === firstClaim ? settle(false) : settlement
+        if (result && typeof result.then === 'function') observe(result.then(settleFirst, settleFirst))
+        else settleFirst()
+      }
+      return settlementConsumed === false || lastRejected ? then(settlement, () => ({ result })) : { result }
+    })
   } catch (err) {
-    settle(false)
+    finishPreparation()
     throw err
   }
-  // #8866 / #10114: a claimed seed whose provider reported no admission while its call
-  // ran. Every in-tree provider reports one before its send settles on every branch that
-  // writes the prompt, and an outcome it cannot know is reported as `uncertain` (consumed
-  // above). So a send that settles with no outcome wrote nothing: the claim is returned
-  // and the next input carries the transcript, the rule a queued item's flush follows
-  // (#10103). A rejected call included; a synchronous return settles it now.
-  // #10103: only the claim this call took; one a queued item's flush takes later is
-  // settled by that send's own admission.
-  if (firstClaim && heldClaim === firstClaim) {
-    if (result && typeof result.then === 'function') {
-      const settleFirst = () => { if (heldClaim === firstClaim) settle(false) }
-      result.then(settleFirst, settleFirst)
-    } else {
-      settle(false)
-    }
-  }
-  return { result }
+  if (prepared && typeof prepared.then === 'function') return prepared.catch(failPreparation).finally(finishPreparation)
+  finishPreparation()
+  return prepared
 }

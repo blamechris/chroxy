@@ -36,7 +36,7 @@ after(() => rmSync(dir, { recursive: true, force: true }))
 const WS = {}
 const MARK = 'the archived question about flags'
 const TIMERS = ['_resultTimeout', '_hardTimeout', '_streamStallTimeout', '_interruptTimer']
-const settle = async () => { for (let i = 0; i < 3; i++) await new Promise((r) => setImmediate(r)) }
+const settle = async () => { for (let i = 0; i < 3; i++) { await Promise.all(managers.map((m) => m._persistence.whenIdle())); await new Promise((r) => setImmediate(r)) } }
 
 /** Every prompt the fake child received on stdin, in order. */
 let writes = []
@@ -180,7 +180,7 @@ describe('continuation seed: inputs that do not come through the input handler (
   it('a session-wake (background-stop follow-up) that is the first input written carries the transcript; history shows the line', async () => {
     const t = boot()
     await t.startChild()
-    const outcome = t.mgr._sendBackgroundStopFollowup(t.sid, t.session, {
+    const outcome = await t.mgr._sendBackgroundStopFollowup(t.sid, t.session, {
       text: 'Background work stopped; continue.', messageId: 'chroxy-bg-1', stillWanted: () => true, release: () => {},
     })
     await settle()
@@ -200,7 +200,7 @@ describe('continuation seed: inputs that do not come through the input handler (
     const t = boot()
     await t.startChild()
     const watcher = buildSessionCiWatcher({ config: {}, sessionManager: t.mgr, survey: async () => null })
-    const outcome = watcher._sendWake(t.sid, { prNumber: 7, verdict: 'success', counts: { total: 2, passed: 2, failed: 0 } })
+    const outcome = await watcher._sendWake(t.sid, { prNumber: 7, verdict: 'success', counts: { total: 2, passed: 2, failed: 0 } })
     await settle()
     assert.equal(outcome, 'injected')
     assert.equal(writes.length, 1)
@@ -214,7 +214,7 @@ describe('continuation seed: inputs that do not come through the input handler (
     // so `wakeSession` is called directly here: the provider queues the wake while its
     // child starts, as it would behind any turn that wrote nothing.
     const t = boot()
-    const outcome = wakeSession(t.session, 'Background work stopped; continue.', {
+    const outcome = await wakeSession(t.session, 'Background work stopped; continue.', {
       turnInput: true, clientMessageId: 'chroxy-bg-2', seedSource: { sessionManager: t.mgr, sessionId: t.sid },
     })
     await settle()
@@ -236,7 +236,7 @@ describe('continuation seed: inputs that do not come through the input handler (
     await t.startChild()
     Object.assign(t.held(), { claimed: true, claimedAt: Date.now(), token: 'other' })
     let released = 0
-    const outcome = t.mgr._sendBackgroundStopFollowup(t.sid, t.session, {
+    const outcome = await t.mgr._sendBackgroundStopFollowup(t.sid, t.session, {
       text: 'Background work stopped; continue.', messageId: 'chroxy-bg-3', stillWanted: () => true, release: () => { released++ },
     })
     await settle()
@@ -244,7 +244,7 @@ describe('continuation seed: inputs that do not come through the input handler (
     assert.equal(released, 0)
     assert.deepEqual(writes, ['Background work stopped; continue.'], 'once, without the transcript')
     assert.equal(t.held()?.token, 'other', 'the other input\'s claim is untouched')
-    t.mgr.settleContinuationSeed(t.sid, 'other', false) // that input wrote nothing
+    await t.mgr.settleContinuationSeed(t.sid, 'other', false) // that input wrote nothing
     await t.turnEnds()
     await t.send('next', 'u1')
     assert.equal(writes.length, 2)
@@ -285,7 +285,7 @@ describe('continuation seed: a wake whose transcript cannot be claimed is delive
     await ticks()
     assert.deepEqual(writes, [CI_LINE], 'delivered once, as before #10116')
     assert.equal(watcher._deferred.size, 0, 'nothing kept back')
-    t.mgr.settleContinuationSeed(t.sid, 'other', false)
+    await t.mgr.settleContinuationSeed(t.sid, 'other', false)
     await t.turnEnds()
     await t.send('next', 'u1')
     assert.equal(writes.length, 2, 'the wake was not sent again')
@@ -309,7 +309,7 @@ describe('continuation seed: a wake whose transcript cannot be claimed is delive
 
   it('a queued wake whose transcript cannot be claimed at its flush is dispatched plain, not dropped', async () => {
     const t = boot()
-    const outcome = wakeSession(t.session, 'Background work stopped; continue.', {
+    const outcome = await wakeSession(t.session, 'Background work stopped; continue.', {
       turnInput: true, clientMessageId: 'chroxy-bg-4', seedSource: { sessionManager: t.mgr, sessionId: t.sid },
     })
     await settle()

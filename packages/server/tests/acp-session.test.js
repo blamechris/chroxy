@@ -12,6 +12,7 @@ import { EventNormalizer } from '../src/event-normalizer.js'
 import { SessionMessageHistory } from '../src/session-message-history.js'
 import { ServerResultSchema } from '@chroxy/protocol'
 import { PermissionRuleStore } from '../src/permission-rule-store.js'
+import { sendWithContinuationSeed } from '../src/continuation-seed-send.js'
 
 // #7319 — the config-driven ACP provider. These tests drive a REAL spawned
 // child process running the scripted fake-acp-agent.js fixture over stdio —
@@ -1030,6 +1031,35 @@ describe('AcpSession — a send during start is held, not refused (#9735)', () =
       { status: 'accepted', delivery: 'dispatch_started' },
     ], 'held first, then accepted when flushed')
   })
+
+  for (const seeded of [false, true]) {
+    it(`an early ${seeded ? 'continued' : 'ordinary'} input through the input lane is queued once and sent after ready`, async () => {
+      const { s, cleanup } = mkSession()
+      const ev = capture(s, ['ready', 'message_queued', 'message_dequeued', 'result', 'error'])
+      // A repeating queue starves the timers, so end it here: a regression then fails instead of spinning.
+      s.on('message_queued', () => { if (ev.length > 20) s.clearOutgoingQueue({ reason: 'cancelled' }) })
+      const sessionManager = seeded ? {
+        hasContinuationSeed: () => true,
+        claimContinuationSeed: async () => ({ token: 'claim', item: null }),
+        settleContinuationSeed: async () => true,
+        isContinuationSeedClaimCurrent: () => true,
+      } : {}
+      const startP = s.start()
+      const resultP = waitFor(s, 'result')
+      try {
+        await sendWithContinuationSeed({
+          sessionManager, sessionId: 'early', session: s, text: 'STOP_REASON:end_turn',
+          buildText: () => 'STOP_REASON:end_turn', sendOptions: { clientMessageId: 'early-1' },
+        })
+        await startP
+        await within(resultP, 10000, 'the held input to be delivered')
+      } finally {
+        await s.destroy()
+        cleanup()
+      }
+      assert.deepEqual(ev.map(([e]) => e), ['message_queued', 'ready', 'message_dequeued', 'result'])
+    })
+  }
 
   it('keeps two early sends in order', async () => {
     const { s, cleanup } = mkSession()

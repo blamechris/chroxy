@@ -53,6 +53,42 @@ function build(overrides = {}) {
 const tick = () => new Promise((r) => setTimeout(r, 10))
 
 describe('ServerOrchestrator — graceful shutdown order (SIGTERM)', () => {
+  it('bounds the final write but lets foreground cleanup finish after 4.5s', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    let finishDisposal
+    const { orchestrator, seq, exits } = build({
+      orchestrationManager: { dispose: () => new Promise(resolve => { finishDisposal = resolve }) },
+      sessionManager: { destroyAll() {
+        seq.push(['destroyAll'])
+        return new Promise(() => {})
+      } },
+    })
+    const pending = orchestrator.shutdown('SIGTERM')
+    assert.ok(seq.some(entry => entry[0] === 'destroyAll'))
+    t.mock.timers.tick(4500)
+    for (let i = 0; i < 5; i++) await Promise.resolve()
+    assert.deepEqual(exits, [], 'foreground cleanup must not be cut short by a whole-shutdown timer')
+    assert.ok(!seq.some(entry => entry[0] === 'wsServer.close'))
+    t.mock.timers.tick(6000)
+    assert.deepEqual(exits, [])
+    finishDisposal()
+    await pending
+    assert.ok(seq.some(entry => entry[0] === 'wsServer.close'))
+    assert.deepEqual(exits, [0])
+  })
+
+  it('waits for the final acknowledgement before socket cleanup', async () => {
+    let acknowledge
+    const { orchestrator, seq } = build({
+      sessionManager: { destroyAll() { return new Promise(resolve => { acknowledge = resolve }) } },
+    })
+    const pending = orchestrator.shutdown('SIGTERM')
+    assert.ok(!seq.some(entry => entry[0] === 'wsServer.close'))
+    acknowledge(true)
+    await pending
+    assert.ok(seq.some(entry => entry[0] === 'wsServer.close'))
+  })
+
   it('runs the full teardown sequence in order, ending in exit(0)', async () => {
     const { orchestrator, seq } = build({ getWorktreeReapTimer: () => 'TIMER' })
     await orchestrator.shutdown('SIGTERM')
@@ -61,7 +97,6 @@ describe('ServerOrchestrator — graceful shutdown order (SIGTERM)', () => {
       'mdns.stop',
       'bonjour.destroy',
       'token.destroy',
-      'serializeState',
       'destroyAll',
       'wsServer.close',
       // After the sockets are closed: destroying it earlier makes live connections'
@@ -92,11 +127,10 @@ describe('ServerOrchestrator — graceful shutdown order (SIGTERM)', () => {
     assert.deepEqual(cleared, ['LATE'], 'the late-assigned timer is cleared (getter, not captured value)')
   })
 
-  it('a serializeState throw is caught — teardown continues to exit(0)', async () => {
+  it('a failed final write is caught — teardown continues to exit(0)', async () => {
     const { orchestrator, seq } = build({
       sessionManager: {
-        serializeState: () => { seq.push(['serializeState']); throw new Error('disk full') },
-        destroyAll: () => seq.push(['destroyAll']),
+        destroyAll: () => { seq.push(['destroyAll']); throw new Error('disk full') },
       },
     })
     await orchestrator.shutdown('SIGTERM')
@@ -161,6 +195,22 @@ describe('ServerOrchestrator — pattern matcher teardown', () => {
 })
 
 describe('ServerOrchestrator — crash handlers (onFatal)', () => {
+  it('a crash during shutdown waits for the existing final write', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    let acknowledge
+    const finalWrite = new Promise(resolve => { acknowledge = resolve })
+    const { orchestrator, exits } = build({ sessionManager: { destroyAll: () => finalWrite } })
+    const shutdown = orchestrator.shutdown('SIGTERM')
+    const crash = orchestrator._onFatal('Unhandled rejection', new Error('late'))
+    await Promise.resolve(); await Promise.resolve(); await Promise.resolve()
+    t.mock.timers.tick(1)
+    assert.deepEqual(exits, [], 'the crash must not exit while its final acknowledgement is pending')
+    acknowledge({ result: 'published' })
+    await shutdown
+    await crash
+    assert.ok(exits.includes(1), 'normal shutdown preserves the crash exit code')
+  })
+
   it('uncaughtException (not during shutdown) runs emergencyCleanupSync then exit(1)', async () => {
     const { orchestrator, seq, cleanups } = build()
     orchestrator._onFatal('Uncaught exception', new Error('boom'))
@@ -182,6 +232,29 @@ describe('ServerOrchestrator — crash handlers (onFatal)', () => {
     assert.ok(exits.includes(1), 'still schedules exit(1) so a stuck shutdown cannot hang forever')
   })
 })
+
+for (const supervised of [false, true]) {
+  it(`fatal preview cleanup keeps the ${supervised ? 'supervised 1' : 'foreground 5.5'} second ceiling`, async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const original = process.env.CHROXY_SUPERVISED
+    process.env.CHROXY_SUPERVISED = supervised ? '1' : '0'
+    const entered = Promise.withResolvers()
+    const { orchestrator, exits } = build({ wsServer: {
+      settleDevPreviews() { entered.resolve(); return new Promise(() => {}) },
+    } })
+    try {
+      orchestrator._onFatal('Uncaught exception', new Error('fatal preview test'))
+      await entered.promise
+      t.mock.timers.tick(supervised ? 999 : 5499)
+      assert.deepEqual(exits, [], 'preview cleanup keeps its complete budget')
+      t.mock.timers.tick(2)
+      assert.deepEqual(exits, [1])
+    } finally {
+      if (original === undefined) delete process.env.CHROXY_SUPERVISED
+      else process.env.CHROXY_SUPERVISED = original
+    }
+  })
+}
 
 describe('ServerOrchestrator — install', () => {
   // SIGHUP included (#5336): Node's default SIGHUP action is to terminate the
@@ -223,7 +296,7 @@ describe('ServerOrchestrator — install', () => {
       addedHup[0]() // simulate the signal
       await tick()
       // The graceful path ran: state was serialized before exit (not a hard kill).
-      assert.ok(seq.some((e) => e[0] === 'serializeState'), 'serializeState ran on SIGHUP')
+      assert.ok(seq.some((e) => e[0] === 'destroyAll'), 'final write ran on SIGHUP')
       assert.deepEqual(seq.at(-1), ['exit', 0], 'exited cleanly after the flush')
     } finally {
       for (const s of signals) {

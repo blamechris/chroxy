@@ -1,4 +1,4 @@
-import { describe, it, mock, afterEach } from 'node:test'
+import { describe, it, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
@@ -12,16 +12,6 @@ import { tmpdir } from 'node:os'
  */
 let verdict = null
 const calls = []
-const real = await import('../src/platform.js')
-mock.module('../src/platform.js', {
-  namedExports: {
-    ...real,
-    writeFileRestricted: (path, data, opts) => {
-      calls.push(opts)
-      return { durabilityUnconfirmed: verdict }
-    },
-  },
-})
 const { SessionStatePersistence } = await import('../src/session-state-persistence.js')
 
 describe('SessionStatePersistence durability verdict (#8866)', () => {
@@ -29,7 +19,10 @@ describe('SessionStatePersistence durability verdict (#8866)', () => {
   afterEach(() => { if (dir) rmSync(dir, { recursive: true, force: true }); dir = null; calls.length = 0; verdict = null })
   const make = () => {
     dir = mkdtempSync(join(tmpdir(), 'chroxy-persist-dur-'))
-    return new SessionStatePersistence({ stateFilePath: join(dir, 'state.json') })
+    return new SessionStatePersistence({ stateFilePath: join(dir, 'state.json'), writer: (request) => {
+      calls.push(request)
+      return { seq: request.seq, result: 'published', durabilityUnconfirmed: verdict }
+    } })
   }
 
   it('passes durable through and exposes an unconfirmed directory fsync', () => {

@@ -13,7 +13,7 @@ import { outcomeRecorder, assertSeedInvariant, assertSeedOutcome } from './helpe
 
 const dir = mkdtempSync(join(tmpdir(), 'seed-settlement-guards-'))
 const managers = []
-const tick = async () => { for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r)) }
+const tick = async () => { for (let i = 0; i < 6; i++) { await Promise.all(managers.map((m) => m._persistence.whenIdle())); await new Promise((r) => setImmediate(r)) } }
 after(() => rmSync(dir, { recursive: true, force: true }))
 afterEach(async () => {
   for (const mgr of managers.splice(0)) {
@@ -23,7 +23,8 @@ afterEach(async () => {
 })
 class PreparingSession extends BaseSession {
   static get providerName() { return 'seed-guards-10093' }
-  start() {}
+  start() { this._processReady = true }
+  _hasTurnInFlight() { return this.holdQueue || super._hasTurnInFlight() }
   destroy() {
     this._destroying = true
     this.removeAllListeners() 
@@ -64,8 +65,8 @@ function boot() {
   mgr._continuationSeeds.set(sid, { seed, claimed: false, claimedAt: 0, token: null })
   const admissions = []
   return { mgr, sid, session, recorder, seedText: seed.text, admissions,
-    send(text) {
-      const out = sendWithContinuationSeed({ sessionManager: mgr, sessionId: sid, session, text,
+    async send(text) {
+      const out = await sendWithContinuationSeed({ sessionManager: mgr, sessionId: sid, session, text,
         sendOptions: { clientMessageId: text, onInputAdmission(a) { admissions.push({ id: text, ...a }) } },
       })
       assert.equal(out.refused, undefined, 'input is not refused by a pending seed claim')
@@ -120,7 +121,7 @@ for (const throwsOnCancel of [false, true]) {
     h.session.dequeueNextOutgoing()
     nextTick.mock.restore()
     assert.equal(typeof dispatch, 'function')
-    assert.doesNotThrow(dispatch, 'flush listener throw must not escape the dispatch tick')
+    await assert.doesNotReject(dispatch, 'flush listener throw must not escape the dispatch tick')
     await tick()
     assert.deepEqual(events, ['first:flush', 'first:cancelled', 'resend:flush'])
     assert.deepEqual(lengths, [1, 1, 0], 'the item being dispatched is never counted as waiting')
@@ -153,11 +154,12 @@ it('F4 a flush listener that presses Stop and then throws still returns the clai
 
 it('F4 a listener that throws on a refusal gets one dequeue, and the sender gets the real reason', async () => {
   const h = boot()
-  // Another send holds the seed, so this item is refused at its flush.
+  // A failed claim write refuses this item at its flush. Busy claims wait.
   h.session.holdQueue = true
   await h.send('first')
   h.session.holdQueue = false
-  const other = h.mgr.claimContinuationSeed(h.sid)
+  const claim = h.mgr.claimContinuationSeed
+  h.mgr.claimContinuationSeed = () => ({ unpersisted: true })
   const events = []
   h.session.on('message_dequeued', (event) => {
     events.push(`${event.clientMessageId}:${event.reason}:${event.queueLength}`)
@@ -166,10 +168,10 @@ it('F4 a listener that throws on a refusal gets one dequeue, and the sender gets
   h.session.dequeueNextOutgoing()
   await tick()
   assert.deepEqual(events, ['first:cancelled:0'], 'one cancellation, with nothing left waiting')
-  assert.deepEqual(h.admissions.map((a) => a.reason ?? a.status), ['queued', 'continuation_seed_pending'], 'the real refusal, once')
+  assert.deepEqual(h.admissions.map((a) => a.reason ?? a.status), ['queued', 'continuation_seed_unpersisted'], 'the real refusal, once')
   assert.equal(h.session.hasDequeueInFlight, false, 'dequeue window is closed')
   h.session.removeAllListeners('message_dequeued')
-  h.mgr.settleContinuationSeed(h.sid, other.token, false)
+  h.mgr.claimContinuationSeed = claim
   await h.send('resend')
   assertSeedOutcome(h, { seedText: h.seedText })
 })
@@ -184,25 +186,25 @@ for (const path of ['release', 'claim back-out']) {
       assert.equal(p._trailingFn, null, 'no other persistence activity can arrange a retry')
       const serialize = p.serializeState.bind(p)
       let claim
-      if (path === 'release') claim = h.mgr.claimContinuationSeed(h.sid)
+      if (path === 'release') claim = await h.mgr.claimContinuationSeed(h.sid)
       let calls = 0
       p.serializeState = (state, opts) => {
         calls++
         if (path === 'claim back-out' && calls === 1) {
           const result = serialize(state, opts)
-          p.lastDurabilityUnconfirmed = 'directory fsync failed on claim'
+          Object.defineProperty(result, 'done', { value: result.done.then((ack) => ({ ...ack, durabilityUnconfirmed: 'directory fsync failed on claim' })), configurable: true })
           return result
         }
         if (calls === (path === 'release' ? 1 : 2)) {
           if (failure === 'write failed') throw new Error('ENOSPC test failure')
           const result = serialize(state, opts)
-          p.lastDurabilityUnconfirmed = 'directory fsync failed on release'
+          Object.defineProperty(result, 'done', { value: result.done.then((ack) => ({ ...ack, durabilityUnconfirmed: 'directory fsync failed on release' })), configurable: true })
           return result
         }
         return serialize(state, opts)
       }
-      if (path === 'release') h.mgr.settleContinuationSeed(h.sid, claim.token, false)
-      else assert.deepEqual(h.mgr.claimContinuationSeed(h.sid), { unpersisted: true })
+      if (path === 'release') await h.mgr.settleContinuationSeed(h.sid, claim.token, false)
+      else assert.deepEqual(await h.mgr.claimContinuationSeed(h.sid), { unpersisted: true })
       assert.equal(h.mgr._continuationSeeds.get(h.sid)?.claimed, false)
       const retryScheduled = !!p._persistTimer
       tc.mock.timers.tick(2000)

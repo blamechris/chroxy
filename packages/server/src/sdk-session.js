@@ -588,7 +588,7 @@ export class SdkSession extends BaseSession {
     const messageId = `${BACKGROUND_STOP_FOLLOWUP_ID_PREFIX}${Date.now().toString(36)}-${turnSeq}`
     const stillWanted = () => !this._destroying && this._turnSeq === turnSeq
     // Off the finishing turn's stack, as the queue flush is.
-    process.nextTick(() => {
+    process.nextTick(async () => {
       if (!stillWanted()) return
       this._rememberFollowupId(messageId)
       // The id is spent by the turn it starts. On every path where that turn will
@@ -596,7 +596,7 @@ export class SdkSession extends BaseSession {
       // it is removed again.
       const release = () => { this._followupMessageIds.delete(messageId) }
       try {
-        const outcome = handler({ text, messageId, stillWanted, release })
+        const outcome = await handler({ text, messageId, stillWanted, release })
         if (outcome === 'refused' || outcome === 'rejected' || outcome === 'error' || outcome === 'not-tui' || outcome === 'empty-text') release()
       } catch (err) {
         release()
@@ -1256,6 +1256,10 @@ export class SdkSession extends BaseSession {
    */
   hasTurnWorkPending() {
     return !!this._drainingTurn || super.hasTurnWorkPending()
+  }
+
+  _resumeInputDrain() {
+    if (!this._drainingTurn) super._resumeInputDrain()
   }
 
   /**

@@ -81,60 +81,51 @@ describe('emergencyCleanup (#5369 — async startup-error teardown)', () => {
   })
 })
 
-describe('emergencyCleanupSync (#5369 — sync crash teardown)', () => {
-  it('runs broadcast → serialize → destroyAll → ws.close → tunnel.stop in order', () => {
+describe('emergencyCleanupSync (bounded async crash teardown)', () => {
+  it('waits for one final write before sockets close', async () => {
     const calls = []
-    emergencyCleanupSync({
+    let acknowledge
+    const pending = emergencyCleanupSync({
       kind: 'Test crash',
       tunnel: { stop: () => calls.push('tunnel.stop') },
-      wsServer: { broadcastShutdown: (r) => calls.push(`broadcast:${r}`), close: () => calls.push('ws.close') },
-      sessionManager: { serializeState: () => calls.push('serialize'), destroyAll: () => calls.push('destroyAll') },
+      wsServer: { broadcastShutdown: r => calls.push(`broadcast:${r}`), close: () => calls.push('ws.close') },
+      sessionManager: { destroyAll() {
+        calls.push('destroyAll')
+        return new Promise(resolve => { acknowledge = resolve })
+      } },
       logger: silent,
     })
-    assert.deepEqual(calls, ['broadcast:crash', 'serialize', 'destroyAll', 'ws.close', 'tunnel.stop'])
+    assert.deepEqual(calls, ['broadcast:crash', 'destroyAll'])
+    acknowledge(true)
+    await pending
+    assert.deepEqual(calls, ['broadcast:crash', 'destroyAll', 'ws.close', 'tunnel.stop'])
   })
 
-  it('survives a non-Error (Symbol) throw without the log formatting itself throwing', () => {
-    // Copilot #5393: `${err}` interpolation throws a TypeError for a Symbol, so
-    // a non-Error throw could break the best-effort cleanup. String(...) guards it.
-    let destroyed = false
-    assert.doesNotThrow(() => emergencyCleanupSync({
+  it('continues teardown when the final write throws a Symbol', async () => {
+    let closed = false, attempts = 0
+    await emergencyCleanupSync({
       kind: 'Test crash',
-      wsServer: { broadcastShutdown() {}, close() {} },
-      // serializeState throws a Symbol — the catch's log must not re-throw.
-      sessionManager: { serializeState() { throw Symbol('boom') }, destroyAll() { destroyed = true } },
+      wsServer: { broadcastShutdown() {}, close() { closed = true } },
+      sessionManager: { destroyAll() { attempts++; throw Symbol('boom') } },
       logger: silent,
-    }))
-    assert.equal(destroyed, true, 'destroyAll still runs after a Symbol-throwing serializeState')
+    })
+    assert.equal(closed, true)
+    assert.equal(attempts, 1)
   })
 
-  it('returns synchronously even while tunnel.stop() hangs (the no-await invariant)', () => {
+  it('does not await a hung tunnel stop', async () => {
     let stopCalled = false
-    const ret = emergencyCleanupSync({
+    await emergencyCleanupSync({
       kind: 'Test crash',
-      // A stop() that never settles would deadlock if awaited.
       tunnel: { stop: () => { stopCalled = true; return new Promise(() => {}) } },
       wsServer: { broadcastShutdown() {}, close() {} },
-      sessionManager: { serializeState() {}, destroyAll() {} },
+      sessionManager: { destroyAll() { return true } },
       logger: silent,
     })
-    assert.equal(ret, undefined, 'must return undefined, not a Promise — proving it never awaits')
-    assert.ok(!(ret instanceof Promise))
-    assert.equal(stopCalled, true, 'tunnel.stop is still fired (fire-and-forget)')
+    assert.equal(stopCalled, true)
   })
 
-  it('labels the serialize-failure log with the `kind`', () => {
-    let logged = ''
-    emergencyCleanupSync({
-      kind: 'Unhandled rejection',
-      wsServer: { broadcastShutdown() {}, close() {} },
-      sessionManager: { serializeState() { throw new Error('disk full') }, destroyAll() {} },
-      logger: { warn: (m) => { logged = m } },
-    })
-    assert.match(logged, /Failed to serialize state during Unhandled rejection/)
-  })
-
-  it('is safe when components are absent', () => {
-    emergencyCleanupSync({ kind: 'k', logger: silent })
+  it('is safe when components are absent', async () => {
+    await emergencyCleanupSync({ kind: 'k', logger: silent })
   })
 })

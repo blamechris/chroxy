@@ -674,9 +674,9 @@ async function handleInput(ws, client, msg, ctx) {
     if (retainedRecord) return retainedRecord.attempt
     if (attempt === undefined) {
       attempt = allocateInputAttempt(entry.session, ctx.sessions.sessionManager.getHistory?.(targetSessionId) ?? [], () => {
-        if (ctx.sessions.sessionManager._flushPersistOrWarn?.(targetSessionId) === false) {
-          log.warn('Input attempt reservation could not be persisted; input continues with restart identity unconfirmed.')
-        }
+        Promise.resolve(ctx.sessions.sessionManager._flushPersistOrWarn?.(targetSessionId)).then((saved) => {
+          if (saved === false) log.warn('Input attempt reservation could not be persisted; input continues with restart identity unconfirmed.')
+        }, (err) => log.warn(`Input attempt reservation could not be persisted: ${err?.message || err}`))
       })
     }
     return attempt
@@ -1355,14 +1355,27 @@ async function handleInput(ws, client, msg, ctx) {
     releaseInputRequest(ctx, inputRecord)
   }
   let sent
+  let recordError = null
   try {
-    sent = sendWithContinuationSeed({
+    sent = await sendWithContinuationSeed({
       sessionManager: sm,
       sessionId: targetSessionId,
       session: entry.session,
       text: textToSend,
       buildText: buildDispatchText,
+      canDispatch: () => {
+        if (sm.getSession?.(targetSessionId)?.session !== entry.session || sm.isBudgetPaused(targetSessionId)) return false
+        const primary = ctx.transport.getPrimary(targetSessionId)
+        return !entry.session.isRunning || !primary || primary === client.id
+      },
       attachments,
+      // Older clients have no correlated admission contract. Preserve their
+      // established fire-and-forget history, primary, and peer-echo behavior, and
+      // record the question before the provider can answer it.
+      onSent: () => {
+        if (inputRecord) return
+        try { commitForwardedEffects() } catch (err) { recordError = err }
+      },
       sendOptions: {
         isVoice: !!msg.isVoice,
         clientMessageId: messageId,
@@ -1429,11 +1442,7 @@ async function handleInput(ws, client, msg, ctx) {
       message: 'The provider has not confirmed admission yet. The server will not retry automatically.',
     })
   }
-
-  // Older clients have no correlated admission contract. Preserve their
-  // established fire-and-forget history, primary, and peer-echo behavior.
-  //
-  if (!inputRecord) commitForwardedEffects()
+  if (recordError) throw recordError
 }
 
 function handleInterrupt(ws, client, msg, ctx) {

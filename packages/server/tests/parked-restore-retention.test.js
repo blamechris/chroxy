@@ -41,23 +41,23 @@ function park(n = 1, extra = {}) {
   return saved
 }
 
-function remove(method, saved) {
+async function remove(method, saved) {
   return method === 'prune'
     ? sm._pruneStaleFailedRestores()
-    : sm.discardFailedRestores({ sessionId: saved.id })
+    : (await sm.discardFailedRestores({ sessionId: saved.id }))
 }
 
 for (const method of ['discard', 'prune']) {
   describe(`${method} archive-ready history (A)`, () => {
     for (const status of ['failed', 'skipped']) {
-      it(`keeps a pending user message with empty history when the archive ${status}`, () => {
+      it(`keeps a pending user message with empty history when the archive ${status}`, async () => {
         const archive = setup({ enabled: status !== 'skipped' })
         if (status === 'failed') archive._writeFile = () => { throw new Error('fixture write failure') }
         const saved = park(1, { history: [], pendingFollowUps: [{ id: 'pending-user', text: 'only queued copy' }] })
         const observed = []
         const real = archive.archiveOutcome.bind(archive)
         archive.archiveOutcome = (ready, reason, options) => { observed.push(ready); return real(ready, reason, options) }
-        const result = remove(method, saved)
+        const result = (await remove(method, saved))
         assert.equal(method === 'prune' ? result : result.count, 0, 'the only queued copy must not be dropped')
         assert.equal(sm._failedRestores.has(saved.id), true)
         assert.equal(observed.length, 1, 'prepare and archive once')
@@ -86,7 +86,7 @@ for (const method of ['discard', 'prune']) {
           if (missing === 'corrupt file') writeFileSync(join(dir, 'archive', `${meta.archiveId}.json.gz`), 'not a record')
         }
         assert.equal(archive.archiveOutcome(saved).status, 'duplicate', 'dedupe alone is insufficient')
-        const result = remove(method, saved)
+        const result = (await remove(method, saved))
         const busy = missing === 'pending'
         assert.equal(method === 'prune' ? result : result.count, busy ? 0 : 1)
         if (method === 'discard' && busy) {
@@ -102,7 +102,7 @@ for (const method of ['discard', 'prune']) {
       })
     }
 
-    it('keeps a newly written copy that expires in the post-write retention sweep', () => {
+    it('keeps a newly written copy that expires in the post-write retention sweep', async () => {
       const archive = setup({ maxAgeDays: 1 })
       const saved = park()
       let now = Date.now()
@@ -114,7 +114,7 @@ for (const method of ['discard', 'prune']) {
         now += 2 * 86400000
         return outcome
       }
-      const result = remove(method, saved)
+      const result = (await remove(method, saved))
       assert.equal(method === 'prune' ? result : result.count, 0, 'write success is not proof of retention')
       assert.equal(sm._failedRestores.has(saved.id), true)
       assert.equal(archive.list().length, 0)
@@ -123,7 +123,7 @@ for (const method of ['discard', 'prune']) {
     it('removes a parked entry when a retained record is readable after reopening the archive', async () => {
       setup()
       const saved = park()
-      const result = remove(method, saved)
+      const result = (await remove(method, saved))
       assert.equal(method === 'prune' ? result : result.count, 1)
       assert.equal(sm._failedRestores.has(saved.id), false)
       const reopened = new SessionArchive({ dir: join(dir, 'archive') })
@@ -137,7 +137,7 @@ for (const method of ['discard', 'prune']) {
       const archive = setup({ maxEntries: 1 })
       const first = park(1)
       const second = park(2)
-      const result = method === 'prune' ? sm._pruneStaleFailedRestores() : sm.discardFailedRestores({ all: true })
+      const result = method === 'prune' ? sm._pruneStaleFailedRestores() : (await sm.discardFailedRestores({ all: true }))
       assert.equal(method === 'prune' ? result : result.count, 1, 'only the final retained archive counts')
       if (method === 'discard') {
         assert.equal(result.kept, 1)
@@ -174,11 +174,11 @@ for (const status of ['failed', 'skipped']) {
 it('two bulk requests never evict an archive whose parked source was removed', async () => {
   const archive = setup({ maxEntries: 25 })
   const saved = Array.from({ length: 26 }, (_, i) => park(i + 1))
-  const first = sm.discardFailedRestores({ all: true })
+  const first = (await sm.discardFailedRestores({ all: true }))
   assert.equal(first.ok, true)
   assert.equal(first.count, 25)
   assert.equal(first.remaining, 1)
-  const second = sm.discardFailedRestores({ all: true })
+  const second = (await sm.discardFailedRestores({ all: true }))
   assert.equal(second.count, 0, 'the 26th write cannot evict an earlier batch')
   assert.equal(second.kept, 1)
   assert.equal(second.reason, 'archive_full')
@@ -191,7 +191,7 @@ it('two bulk requests never evict an archive whose parked source was removed', a
 
 for (const method of ['discard', 'prune', 'boot']) {
   for (const failure of ['unconfirmed', 'throw']) {
-    it(`${method} keeps parked history after a ${failure} durable write`, () => {
+    it(`${method} keeps parked history after a ${failure} durable write`, async () => {
       const archive = setup()
       const saved = park()
       archive._writeFile = (path, bytes, options) => {
@@ -206,7 +206,7 @@ for (const method of ['discard', 'prune', 'boot']) {
         sm._failedRestores.clear()
         sm.restoreState()
       } else {
-        const result = remove(method, saved)
+        const result = (await remove(method, saved))
         assert.equal(method === 'prune' ? result : result.count, 0)
       }
       assert.equal(sm._failedRestores.has(saved.id), true, 'readable bytes alone are not confirmed durable')
@@ -217,7 +217,7 @@ for (const method of ['discard', 'prune', 'boot']) {
         // confirm a fresh copy before the parked source can be dropped.
         archive._index = null
         archive._writeFile = writeFileRestricted
-        const retry = sm.discardFailedRestores({ sessionId: saved.id })
+        const retry = (await sm.discardFailedRestores({ sessionId: saved.id }))
         assert.equal(retry.count, 1)
         assert.equal(archive.hasRetainedSnapshot(saved), true)
         assert.equal(sm._failedRestores.has(saved.id), false)
@@ -226,20 +226,20 @@ for (const method of ['discard', 'prune', 'boot']) {
   }
 }
 
-it('parked moves respect the byte cap without evicting an existing record', () => {
+it('parked moves respect the byte cap without evicting an existing record', async () => {
   const archive = setup()
   const first = park(1)
-  assert.equal(sm.discardFailedRestores({ sessionId: first.id }).count, 1)
+  assert.equal((await sm.discardFailedRestores({ sessionId: first.id })).count, 1)
   archive._maxMegabytes = archive.list()[0].bytes / (1024 * 1024) + 0.000001
   const second = park(2)
-  const result = sm.discardFailedRestores({ sessionId: second.id })
+  const result = (await sm.discardFailedRestores({ sessionId: second.id }))
   assert.equal(result.reason, 'archive_full')
   assert.equal(result.kept, 1)
   assert.equal(archive.hasRetainedSnapshot(first), true)
   assert.equal(sm._failedRestores.has(second.id), true)
 })
 
-it('an expiry during preparation refuses a parked move without writing or evicting', () => {
+it('an expiry during preparation refuses a parked move without writing or evicting', async () => {
   const archive = setup({ maxAgeDays: 1 })
   const saved = park()
   const prepare = archive._prepare.bind(archive)
@@ -248,7 +248,7 @@ it('an expiry during preparation refuses a parked move without writing or evicti
     archive._now = () => Date.now() + 2 * 86400000
     return result
   }
-  const result = sm.discardFailedRestores({ sessionId: saved.id })
+  const result = (await sm.discardFailedRestores({ sessionId: saved.id }))
   assert.equal(result.reason, 'archive_full')
   assert.equal(result.kept, 1)
   assert.equal(archive.list().length, 0)
@@ -260,7 +260,7 @@ function longHistory() {
 }
 
 for (const method of ['discard', 'prune', 'boot']) {
-  it(`${method} keeps complete parked history when the record bound would omit oldest entries`, () => {
+  it(`${method} keeps complete parked history when the record bound would omit oldest entries`, async () => {
     const archive = setup()
     archive._maxRecordBytes = 1400
     const saved = park(1, { history: longHistory() })
@@ -268,12 +268,12 @@ for (const method of ['discard', 'prune', 'boot']) {
       sm._failedRestores.clear()
       sm.restoreState()
     } else {
-      const result = remove(method, saved)
+      const result = (await remove(method, saved))
       assert.equal(method === 'prune' ? result : result.count, 0, 'truncation cannot permit removal')
       if (method === 'discard') {
         assert.equal(result.kept, 1)
         assert.equal(result.reason, 'archive_record_too_large')
-        assert.equal(sm.discardFailedRestores({ all: true }).reason, 'archive_record_too_large')
+        assert.equal((await sm.discardFailedRestores({ all: true })).reason, 'archive_record_too_large')
       }
     }
     assert.equal(sm._failedRestores.has(saved.id), true)
@@ -294,13 +294,13 @@ it('a readable ordinary truncated archive is never preservation proof for a park
   archive._index[0].omittedOldest = 0
   archive._index[0].historyLength = 10
   assert.equal(archive.hasRetainedSnapshot(saved), false, 'readable record metadata must also prove completeness')
-  assert.equal(sm.discardFailedRestores({ sessionId: saved.id }).count, 0)
+  assert.equal((await sm.discardFailedRestores({ sessionId: saved.id })).count, 0)
   assert.equal(sm._failedRestores.has(saved.id), true)
 })
 
 for (const code of ['EINVAL', 'ENOTSUP', 'EPERM']) {
   for (const [stage, failedCall] of [['record file', 1], ['record directory', 2], ['index file', 3], ['index directory', 4]]) {
-    it(`strict parked durability keeps the source on ${code} from ${stage} fsync`, { skip: process.platform === 'win32' && stage.endsWith('directory') }, t => {
+    it(`strict parked durability keeps the source on ${code} from ${stage} fsync`, { skip: process.platform === 'win32' && stage.endsWith('directory') }, async t => {
       const archive = setup()
       const saved = park()
       let calls = 0
@@ -312,7 +312,7 @@ for (const code of ['EINVAL', 'ENOTSUP', 'EPERM']) {
       })
       syncBuiltinESMExports()
       try {
-        const result = sm.discardFailedRestores({ sessionId: saved.id })
+        const result = (await sm.discardFailedRestores({ sessionId: saved.id }))
         assert.ok(calls >= targetCall, 'the real writer reached the failing syscall')
         assert.equal(result.count, 0, `${stage} fsync failure must keep the source`)
         assert.equal(result.kept, 1)
@@ -327,7 +327,7 @@ for (const code of ['EINVAL', 'ENOTSUP', 'EPERM']) {
   }
 }
 
-it('an explicit retry writes a fresh strictly confirmed complete copy before dropping the source', { skip: process.platform === 'win32' }, t => {
+it('an explicit retry writes a fresh strictly confirmed complete copy before dropping the source', { skip: process.platform === 'win32' }, async t => {
   const archive = setup()
   const saved = park()
   let rejectSync = true
@@ -340,15 +340,15 @@ it('an explicit retry writes a fresh strictly confirmed complete copy before dro
   })
   syncBuiltinESMExports()
   try {
-    assert.equal(sm.discardFailedRestores({ sessionId: saved.id }).count, 0)
+    assert.equal((await sm.discardFailedRestores({ sessionId: saved.id })).count, 0)
     assert.equal(archive._index.length, 0, 'unconfirmed attempt releases its slot')
     const beforeRetry = calls
-    assert.equal(sm.discardFailedRestores({ sessionId: saved.id }).count, 0)
+    assert.equal((await sm.discardFailedRestores({ sessionId: saved.id })).count, 0)
     assert.ok(calls > beforeRetry, 'a retry really attempts strict durability')
     assert.equal(archive._index.length, 0, 'another failed attempt also releases its slot')
     rejectSync = false
     const beforeSuccess = calls
-    assert.equal(sm.discardFailedRestores({ sessionId: saved.id }).count, 1)
+    assert.equal((await sm.discardFailedRestores({ sessionId: saved.id })).count, 1)
     assert.ok(calls >= beforeSuccess + 2, 'retry syncs a new file and directory')
     assert.equal(archive._unconfirmedWrites.size, 0)
     assert.equal(archive._index.length, 1, 'only the confirmed copy remains')
@@ -361,10 +361,10 @@ it('an explicit retry writes a fresh strictly confirmed complete copy before dro
 })
 
 for (const [stage, failedCall] of [['record file', 1], ['record directory', 2], ['index file', 3], ['index directory', 4]]) {
-  it(`a parked retry uses the last archive slot after ${stage} confirmation fails once`, { skip: process.platform === 'win32' }, t => {
+  it(`a parked retry uses the last archive slot after ${stage} confirmation fails once`, { skip: process.platform === 'win32' }, async t => {
     const archive = setup({ maxEntries: 2 })
     const unrelated = park(1)
-    assert.equal(sm.discardFailedRestores({ sessionId: unrelated.id }).count, 1)
+    assert.equal((await sm.discardFailedRestores({ sessionId: unrelated.id })).count, 1)
     const [existing] = archive.list()
     const existingBytes = readFileSync(join(dir, 'archive', `${existing.archiveId}.json.gz`))
     const saved = park(2)
@@ -380,7 +380,7 @@ for (const [stage, failedCall] of [['record file', 1], ['record directory', 2], 
     })
     syncBuiltinESMExports()
     try {
-      const failed = sm.discardFailedRestores({ sessionId: saved.id })
+      const failed = (await sm.discardFailedRestores({ sessionId: saved.id }))
       assert.equal(failedSync, true, 'confirmation reached the failing fsync')
       assert.equal(failed.count, 0)
       assert.equal(failed.code, 'FAILED_RESTORE_ARCHIVE_FAILED')
@@ -391,7 +391,7 @@ for (const [stage, failedCall] of [['record file', 1], ['record directory', 2], 
       syncBuiltinESMExports()
     }
 
-    const retry = sm.discardFailedRestores({ sessionId: saved.id })
+    const retry = (await sm.discardFailedRestores({ sessionId: saved.id }))
     assert.equal(retry.count, 1, 'the failed confirmation must not consume the last slot')
     assert.equal(retry.ok, true)
     assert.equal(sm._failedRestores.has(saved.id), false)
@@ -409,29 +409,29 @@ for (const [stage, failedCall] of [['record file', 1], ['record directory', 2], 
   })
 }
 
-it('expired rows do not consume parked-move count or byte capacity', () => {
+it('expired rows do not consume parked-move count or byte capacity', async () => {
   const archive = setup({ maxEntries: 1, maxAgeDays: 1 })
   const first = park(1)
-  assert.equal(sm.discardFailedRestores({ sessionId: first.id }).count, 1)
+  assert.equal((await sm.discardFailedRestores({ sessionId: first.id })).count, 1)
   const [expired] = archive._index
   archive._maxMegabytes = expired.bytes * 1.5 / (1024 * 1024)
   archive._now = () => expired.archivedAt + 2 * 86400000
   const second = park(2)
-  assert.equal(sm.discardFailedRestores({ sessionId: second.id }).count, 1)
+  assert.equal((await sm.discardFailedRestores({ sessionId: second.id })).count, 1)
   assert.equal(archive.hasRetainedSnapshot(second), true)
 })
 
-it('a live row without byte metadata counts as zero bytes in parked capacity', () => {
+it('a live row without byte metadata counts as zero bytes in parked capacity', async () => {
   const archive = setup()
   const first = park(1)
-  assert.equal(sm.discardFailedRestores({ sessionId: first.id }).count, 1)
+  assert.equal((await sm.discardFailedRestores({ sessionId: first.id })).count, 1)
   delete archive._index[0].bytes
   const second = park(2)
-  assert.equal(sm.discardFailedRestores({ sessionId: second.id }).count, 1)
+  assert.equal((await sm.discardFailedRestores({ sessionId: second.id })).count, 1)
   assert.equal(archive.hasRetainedSnapshot(first), true)
 })
 
-it('an ordinary best-effort write still needs strict confirmation before replacing a parked source', t => {
+it('an ordinary best-effort write still needs strict confirmation before replacing a parked source', async t => {
   const archive = setup()
   const saved = park()
   t.mock.method(fs, 'fsyncSync', () => { throw Object.assign(new Error('fixture unsupported sync'), { code: 'EINVAL' }) })
@@ -439,7 +439,7 @@ it('an ordinary best-effort write still needs strict confirmation before replaci
   try {
     assert.equal(archive.archiveOutcome(saved).status, 'archived', 'ordinary write keeps best-effort behavior')
     assert.equal(archive.hasRetainedSnapshot(saved), false, 'best-effort durability cannot satisfy a parked move')
-    assert.equal(sm.discardFailedRestores({ sessionId: saved.id }).count, 0)
+    assert.equal((await sm.discardFailedRestores({ sessionId: saved.id })).count, 0)
     assert.equal(sm._failedRestores.has(saved.id), true)
   } finally {
     t.mock.restoreAll()
@@ -447,7 +447,7 @@ it('an ordinary best-effort write still needs strict confirmation before replaci
   }
 })
 
-it('an existing ordinary copy needs a strictly durable index before a parked move', t => {
+it('an existing ordinary copy needs a strictly durable index before a parked move', async t => {
   const archive = setup()
   const saved = park()
   assert.equal(archive.archiveOutcome(saved).status, 'archived')
@@ -460,7 +460,7 @@ it('an existing ordinary copy needs a strictly durable index before a parked mov
   })
   syncBuiltinESMExports()
   try {
-    const result = sm.discardFailedRestores({ sessionId: saved.id })
+    const result = (await sm.discardFailedRestores({ sessionId: saved.id }))
     assert.ok(calls >= (process.platform === 'win32' ? 2 : 3))
     assert.equal(result.count, 0)
     assert.equal(result.kept, 1)
@@ -480,15 +480,15 @@ for (const method of ['discard', 'bulk', 'prune', 'boot']) {
     const newer = archive.archiveOutcome({ ...saved, lastActivityAt: saved.lastActivityAt + 1,
       history: [shared, { ...shared, content: 'newer message' }] }).meta
     if (method === 'boot') { sm._failedRestores.clear(); sm.restoreState() }
-    else if (method === 'bulk') sm.discardFailedRestores({ all: true })
-    else remove(method, saved)
+    else if (method === 'bulk') (await sm.discardFailedRestores({ all: true }))
+    else await remove(method, saved)
     assert.equal(sm._failedRestores.has(saved.id), false)
     const copies = archive.list().filter(row => row.archiveId !== newer.archiveId)
     assert.equal(copies.length, 1, 'a distinct source copy is required')
     assert.deepEqual((await archive.getHistoryPage(copies[0].archiveId)).entries, saved.history)
   })
 
-  it(`${method} keeps the source on a history hash mismatch at read-back`, () => {
+  it(`${method} keeps the source on a history hash mismatch at read-back`, async () => {
     const archive = setup()
     const saved = park()
     assert.equal(archive.archiveOutcome(saved).status, 'archived', 'an existing exact copy cannot replace the new proof')
@@ -502,7 +502,7 @@ for (const method of ['discard', 'bulk', 'prune', 'boot']) {
     }
     if (method === 'boot') { sm._failedRestores.clear(); sm.restoreState() }
     else {
-      const result = method === 'bulk' ? sm.discardFailedRestores({ all: true }) : remove(method, saved)
+      const result = method === 'bulk' ? (await sm.discardFailedRestores({ all: true })) : (await remove(method, saved))
       assert.equal(method === 'prune' ? result : result.count, 0)
       if (method !== 'prune') assert.equal(result.reason, 'archive_copy_mismatch')
     }
@@ -517,7 +517,7 @@ for (const method of ['discard', 'bulk', 'prune', 'boot']) {
     assert.equal(archive.enqueue({ ...saved, id: 'queued-session' }).status, 'queued')
     if (method === 'boot') { sm._failedRestores.clear(); sm.restoreState() }
     else {
-      const result = method === 'bulk' ? sm.discardFailedRestores({ all: true }) : remove(method, saved)
+      const result = method === 'bulk' ? (await sm.discardFailedRestores({ all: true })) : (await remove(method, saved))
       assert.equal(method === 'prune' ? result : result.count, 0)
       if (method !== 'prune') assert.equal(result.reason, 'archive_busy')
     }
@@ -538,13 +538,13 @@ it('ordinary queued writes never accumulate parked strict-write markers', async 
   assert.equal(archive._confirmedWrites.size, 0)
 })
 
-it('server batches retain a protected worktree while moving 26 ordinary rows', () => {
+it('server batches retain a protected worktree while moving 26 ordinary rows', async () => {
   setup()
   const protectedSource = park(1, { worktreePath: '/fixture/protected-worktree' })
   for (let i = 2; i <= 27; i++) park(i)
-  const first = sm.discardFailedRestores({ all: true })
+  const first = (await sm.discardFailedRestores({ all: true }))
   assert.deepEqual(first, { ok: true, count: 25, kept: 1, remaining: 1 })
-  const second = sm.discardFailedRestores({ all: true })
+  const second = (await sm.discardFailedRestores({ all: true }))
   assert.deepEqual(second, { ok: true, count: 1, kept: 1, remaining: 0 })
   assert.deepEqual([...sm._failedRestores.keys()], [protectedSource.id])
 })
@@ -567,10 +567,10 @@ describe('automatic archive capacity reason (#10293)', () => {
   const reason = saved => sm.getFailedRestores().find(row => row.sessionId === saved.id)?.automaticArchiveReason
   const marker = saved => sm.serializeState().sessions.find(row => row.id === saved.id)?.failedRestore
 
-  it('marks only the attempted archive_full row, not protected, recent or unattempted rows', () => {
+  it('marks only the attempted archive_full row, not protected, recent or unattempted rows', async () => {
     const archive = setup({ maxEntries: 1 })
     const existing = park(99)
-    assert.equal(sm.discardFailedRestores({ sessionId: existing.id }).count, 1)
+    assert.equal((await sm.discardFailedRestores({ sessionId: existing.id })).count, 1)
     const protectedSource = park(1, { worktreePath: '/fixture/protected-worktree' })
     const recent = park(2, { lastActivityAt: Date.now() })
     const noTime = park(3, { lastActivityAt: null })
@@ -613,10 +613,10 @@ describe('automatic archive capacity reason (#10293)', () => {
     }
   }
 
-  it('survives serialization and a restart without another archive attempt', () => {
+  it('survives serialization and a restart without another archive attempt', async () => {
     setup({ maxEntries: 1 })
     const existing = park(99)
-    assert.equal(sm.discardFailedRestores({ sessionId: existing.id }).count, 1)
+    assert.equal((await sm.discardFailedRestores({ sessionId: existing.id })).count, 1)
     const saved = park()
     assert.equal(sm._pruneStaleFailedRestores(), 0)
     assert.equal(reason(saved), 'archive_full')
@@ -624,7 +624,7 @@ describe('automatic archive capacity reason (#10293)', () => {
     // Still stale for the startup split, but not TTL-expired: boot must load
     // the persisted evidence rather than manufacture it with another attempt.
     saved.lastActivityAt = Date.now() - 2 * 86400000
-    assert.equal(sm._flushPersist(), true)
+    assert.equal((await sm._flushPersist()), true)
     const stateFilePath = join(dir, 'state.json')
     const persisted = JSON.parse(readFileSync(stateFilePath, 'utf8')).sessions[0].failedRestore
     assert.equal(persisted.failureId, failureId)
@@ -640,10 +640,10 @@ describe('automatic archive capacity reason (#10293)', () => {
     assert.equal(sm.getFailedRestores()[0].failureId, failureId)
   })
 
-  it('startup TTL records archive_full on an already parked entry', () => {
+  it('startup TTL records archive_full on an already parked entry', async () => {
     setup({ maxEntries: 1 })
     const existing = park(99)
-    assert.equal(sm.discardFailedRestores({ sessionId: existing.id }).count, 1)
+    assert.equal((await sm.discardFailedRestores({ sessionId: existing.id })).count, 1)
     const saved = park()
     assert.equal(reason(saved), undefined)
     sm._failedRestores.clear()
@@ -690,11 +690,11 @@ describe('automatic archive capacity reason (#10293)', () => {
   })
 
   for (const method of ['prune', 'discard']) {
-    it(`${method} removes the reason with the parked entry after a retained copy`, () => {
+    it(`${method} removes the reason with the parked entry after a retained copy`, async () => {
       setup()
       const saved = park()
       sm._failedRestores.get(saved.id).automaticArchiveReason = 'archive_full'
-      const result = remove(method, saved)
+      const result = (await remove(method, saved))
       assert.equal(method === 'prune' ? result : result.count, 1)
       assert.equal(sm._failedRestores.has(saved.id), false)
       assert.deepEqual(sm.getFailedRestores(), [])
@@ -705,25 +705,25 @@ describe('automatic archive capacity reason (#10293)', () => {
     })
   }
 
-  it('explicit discard at capacity never sets an automatic reason', () => {
+  it('explicit discard at capacity never sets an automatic reason', async () => {
     setup({ maxEntries: 1 })
     const existing = park(99)
-    assert.equal(sm.discardFailedRestores({ sessionId: existing.id }).count, 1)
+    assert.equal((await sm.discardFailedRestores({ sessionId: existing.id })).count, 1)
     const saved = park()
-    assert.equal(sm.discardFailedRestores({ sessionId: saved.id }).reason, 'archive_full')
+    assert.equal((await sm.discardFailedRestores({ sessionId: saved.id })).reason, 'archive_full')
     assert.equal(reason(saved), undefined)
     assert.equal(Object.hasOwn(marker(saved), 'automaticArchiveReason'), false)
   })
 
-  it('a later explicit discard with another outcome clears and persists the reason', () => {
+  it('a later explicit discard with another outcome clears and persists the reason', async () => {
     const archive = setup()
     const saved = park()
     sm._failedRestores.get(saved.id).automaticArchiveReason = 'archive_full'
     archive._writeFile = () => { throw new Error('fixture failed write') }
-    assert.equal(sm.discardFailedRestores({ sessionId: saved.id }).count, 0)
+    assert.equal((await sm.discardFailedRestores({ sessionId: saved.id })).count, 0)
     assert.equal(reason(saved), undefined)
     assert.ok(sm._persistTimer, 'a refused discard still schedules the changed metadata')
-    assert.equal(sm._flushPersist(), true)
+    assert.equal((await sm._flushPersist()), true)
     assert.equal(Object.hasOwn(JSON.parse(readFileSync(join(dir, 'state.json'), 'utf8')).sessions[0].failedRestore, 'automaticArchiveReason'), false)
   })
 })

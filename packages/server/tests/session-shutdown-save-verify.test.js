@@ -23,15 +23,15 @@ describe('save verification across shutdown', () => {
     rmSync(dir, { recursive: true, force: true })
   })
 
-  it('reports true for an ordinary save and writes the current session', () => {
-    assert.equal(manager._flushPersistOrWarn('s1'), true)
+  it('reports true for an ordinary save and writes the current session', async () => {
+    assert.equal(await manager._flushPersistOrWarn('s1'), true)
     const state = JSON.parse(readFileSync(stateFile, 'utf8'))
     assert.equal(state.sessions[0].id, 's1')
     assert.equal(state.sessions[0].name, 'Before shutdown')
   })
 
   for (const path of ['flush', 'native-resume callback']) {
-    it(`reports false for a skipped ${path} save after shutdown`, (t) => {
+    it(`reports false for a skipped ${path} save after shutdown`, async (t) => {
       // Capture the same callback supplied as nativeResumePersist by createSession.
       const save = path === 'flush'
         ? () => manager._flushPersist()
@@ -41,7 +41,7 @@ describe('save verification across shutdown', () => {
       manager.destroyAll()
       const before = readFileSync(stateFile, 'utf8')
       assert.equal(JSON.parse(before).sessions[0].id, 's1', 'shutdown saved the live session')
-      const generation = manager._persistence._writeGen
+      const generation = manager._persistence._writeSeq
       let serializerResult
       const serialize = manager.serializeState.bind(manager)
       t.mock.method(manager, 'serializeState', (...args) => {
@@ -49,9 +49,9 @@ describe('save verification across shutdown', () => {
         return serializerResult
       })
 
-      const saved = save()
+      const saved = await save()
       const unchanged = readFileSync(stateFile, 'utf8') === before
-      const writes = manager._persistence._writeGen - generation
+      const writes = manager._persistence._writeSeq - generation
       t.diagnostic(JSON.stringify({ destroying: manager._destroying, serializerResult, saved, unchanged, writes }))
       assert.equal(serializerResult, null, 'serializer skipped the save during shutdown')
       assert.equal(unchanged, true, 'the final shutdown snapshot survives')

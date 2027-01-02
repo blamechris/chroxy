@@ -332,9 +332,9 @@ class ManagedNativeFixture extends CodexAppServerSession {
   start() { this.startPromise = super.start(); return this.startPromise }
 }
 registerProvider('test-native-resume', ManagedNativeFixture)
-function manager(f) {
+function manager(f, opts = {}) {
   ManagedNativeFixture.fixture = f
-  return new SessionManager({ skipPreflight: true, defaultCwd: f.cwd, stateFilePath: join(f.dir, 'state.json') })
+  return new SessionManager({ skipPreflight: true, defaultCwd: f.cwd, stateFilePath: join(f.dir, 'state.json'), ...opts })
 }
 async function settle() { await new Promise(r => setImmediate(r)); await new Promise(r => setImmediate(r)) }
 async function createManaged(f, mgr) {
@@ -348,6 +348,85 @@ async function createManaged(f, mgr) {
 }
 
 describe('native settings runtime-info updates (#10208)', () => {
+  it('awaits the real manager persistence callback without advertising the projected startup settings', async () => {
+    const f = fixture(); let mgr, s, acknowledge, pending, held = false
+    let entered
+    const waiting = new Promise(resolve => { entered = resolve })
+    try {
+      mgr = manager(f, { stateWriter: request => {
+        const snapshot = JSON.parse(request.bytes)
+        if (!held && snapshot.sessions.some(session => session.nativeResume)) {
+          held = true
+          assert.equal(snapshot.sessions[0].nativeResume.settingsVerified, true)
+          entered()
+          return new Promise(resolve => { acknowledge = () => resolve({ result: 'published' }) })
+        }
+        return { result: 'published' }
+      } })
+      const id = mgr.createSession({ provider: 'test-native-resume', cwd: f.cwd, codexSandbox: 'read-only' })
+      s = mgr.getSession(id).session
+      pending = ManagedNativeFixture.last.startPromise
+      await waiting
+      assert.equal(s._processReady, false)
+      assert.equal(s.providerRuntimeCapabilities.nativeResume, false)
+      s.setThinkingLevel('low')
+      acknowledge()
+      await pending
+      assert.equal(s._processReady, true)
+      assert.equal(s.providerRuntimeCapabilities.nativeResume, false, 'the old startup acknowledgement cannot verify a later choice')
+    } finally {
+      acknowledge?.()
+      await pending?.catch(() => {})
+      if (mgr) { mgr._persistence._writer = () => ({ result: 'published' }); await mgr.destroyAll() }
+      f.cleanup()
+    }
+  })
+
+  it('keeps startup unready until its native identity write is acknowledged', async () => {
+    const f = fixture(); let s, acknowledge, pending
+    let entered
+    const waiting = new Promise(resolve => { entered = resolve })
+    try {
+      s = f.session({ nativeResumePersist: () => { entered(); return new Promise(resolve => { acknowledge = resolve }) } })
+      pending = s.start()
+      await waiting
+      assert.equal(s._processReady, false)
+      assert.equal(s.providerRuntimeCapabilities.nativeResume, false)
+      assert.equal(s._nativeSettingsUnverified, true)
+      acknowledge(true)
+      await pending
+      assert.equal(s._processReady, true)
+      assert.equal(s.providerRuntimeCapabilities.nativeResume, true)
+    } finally { acknowledge?.(false); await pending?.catch(() => {}); await s?.destroy(); f.cleanup() }
+  })
+
+  for (const change of ['model', 'effort', 'mode', 'turn', 'destroy', 'failed']) it(`keeps settings unverified after ${change} during persistence acknowledgement`, async () => {
+    const f = fixture(); let s, acknowledge, pending
+    let entered
+    const waiting = new Promise(resolve => { entered = resolve })
+    try {
+      s = f.session()
+      await s.start()
+      s._setNativeSettingsUnverified(true)
+      s._nativeResumePersist = () => { entered(); return new Promise(resolve => { acknowledge = resolve }) }
+      pending = s._observeNativeSettings()
+      await waiting
+      assert.equal(s.providerRuntimeCapabilities.nativeResume, false, 'a pending write cannot advertise availability')
+      assert.equal(s._nativeSettingsUnverified, true)
+      assert.equal(s.nativeResumeState.settingsVerified, true, 'the persistence projection survives a deferred rebuild')
+      if (change === 'model') { s.setModel('gpt-next'); s.setModel(null) }
+      if (change === 'effort') { s.setThinkingLevel('low'); s.setThinkingLevel(null) }
+      if (change === 'mode') { s.setPermissionMode('auto'); s.setPermissionMode('approve') }
+      if (change === 'turn') s._messageCounter++
+      if (change === 'destroy') await s.destroy()
+      acknowledge(change !== 'failed')
+      await pending
+      assert.equal(s._nativeSettingsUnverified, true)
+      assert.equal(s.providerRuntimeCapabilities.nativeResume, false)
+      assert.equal(s.nativeResumeState.settingsVerified, false)
+    } finally { acknowledge?.(false); await pending?.catch(() => {}); await s?.destroy(); f.cleanup() }
+  })
+
   it('re-observes after a refused turn invalidates the previous settings read (#10245)', async () => {
     const f = fixture(); let s, releaseFirst, releaseSecond
     try {

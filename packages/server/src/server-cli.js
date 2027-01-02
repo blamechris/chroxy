@@ -34,6 +34,7 @@ import { PushNotificationHandler } from './server-cli/push-notification-handler.
 import { StartupDisplay, supervisorReportsTerminal } from './server-cli/startup-display.js'
 import { TunnelLifecycleHandler } from './server-cli/tunnel-lifecycle-handler.js'
 import { ServerOrchestrator } from './server-cli/server-orchestrator.js'
+import { awaitFinalStateWrite, CRASH_STATE_WRITE_TIMEOUT_MS } from './server-cli/final-state-write.js'
 import { hostname, homedir } from 'os'
 import { readFileSync } from 'fs'
 import { fileURLToPath } from 'url'
@@ -856,34 +857,19 @@ export async function emergencyCleanup({
   try { tokenManager?.destroy() } catch {}
   try { pairingManager?.destroy() } catch {}
   try { boundedRegex.close() } catch {}
-  try { sessionManager?.destroyAll() } catch (err) { logger?.warn?.(`emergencyCleanup: destroyAll failed: ${String(err?.message || err)}`) }
+  await awaitFinalStateWrite(sessionManager, { log: logger })
 }
 
 /**
- * #5369: unified SYNCHRONOUS crash teardown for uncaughtException /
- * unhandledRejection. `kind` is the log label. Deliberately NOT async and does
- * NOT await tunnel.stop() — the sigterm-not-sigkill invariant: a hung stop must
- * never block the setTimeout-driven process.exit in the caller (otherwise an
- * installed crash handler suppresses Node's default crash-exit and could leave
- * the process alive forever). Order: broadcast → serialize → destroyAll → ws
- * close → tunnel.stop (fire-and-forget) → removeConnectionInfo. destroyAll runs
- * before wsServer.close so SDK sessions auto-deny pending permissions first.
+ * Crash teardown keeps the historical export name. Only the final state write
+ * is awaited, for at most 2s; tunnel shutdown remains fire-and-forget.
  */
-export function emergencyCleanupSync({ kind, tunnel, wsServer, sessionManager, logger = log }) {
+export async function emergencyCleanupSync({ tunnel, wsServer, sessionManager, logger = log }) {
   try { wsServer?.broadcastShutdown('crash', 0) } catch {}
-  // Persist sessions before destroying — losing the user's restored state on
-  // crash is worse UX than the small risk of writing partial state. The
-  // try/catch isolates serialization failures so destroyAll() still runs.
-  // logger?.warn?.() + String(...) so a minimal/nullish logger or a non-Error
-  // throw can't itself throw and abort the remaining crash teardown.
-  try { sessionManager?.serializeState() } catch (serializeErr) {
-    logger?.warn?.(`Failed to serialize state during ${kind}: ${String(serializeErr?.stack || serializeErr)}`)
-  }
   try { boundedRegex.close() } catch {}
-  try { sessionManager?.destroyAll() } catch {}
+  await awaitFinalStateWrite(sessionManager, { timeoutMs: CRASH_STATE_WRITE_TIMEOUT_MS, log: logger })
   try { wsServer?.close() } catch {}
-  // NO await — see the invariant above.
-  try { if (tunnel) tunnel.stop() } catch {}
+  try { if (tunnel) Promise.resolve(tunnel.stop()).catch(() => {}) } catch {}
   try { removeConnectionInfo(process.pid) } catch {}
 }
 
