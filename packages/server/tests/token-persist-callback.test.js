@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync, readFileSync, writeFileSync, statSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { createHash } from 'node:crypto'
 import { buildTokenPersistCallback, persistTokenToConfigFile } from '../src/server-cli.js'
 import { TokenManager } from '../src/token-manager.js'
 
@@ -72,6 +73,61 @@ describe('token onPersist callback (#7055)', () => {
     writeFileSync(configFile, JSON.stringify({ apiToken: 'old-token', port: 8765 }, null, 2))
   })
   afterEach(() => { try { rmSync(dir, { recursive: true, force: true }) } catch { /* */ } })
+
+  const hash = token => createHash('sha256').update(token).digest('hex')
+  for (const state of ['readable', 'unreadable', 'unavailable']) {
+    it(`${state} keychain: fallbacks retain the replaced token hash in the token write`, () => {
+      const writes = []
+      const callback = () => buildTokenPersistCallback({
+        configFile,
+        keychainTokenHash: hash(state === 'readable' ? 'other-export' : 'wrapper-token'),
+        _isKeychainAvailable: () => state !== 'unavailable',
+        _getToken: () => state === 'readable' ? 'wrapper-token' : null,
+        _setToken: () => {},
+        _write: (file, body, opts) => { writes.push({ body: JSON.parse(body), opts }); writeFileSync(file, body) },
+      })
+      callback()('first-token', { reason: 'revoke' })
+      assert.equal(writes.length, 1)
+      assert.deepEqual(writes[0].body, { apiToken: 'first-token', port: 8765, apiTokenReplacesKeychainHash: hash('wrapper-token') })
+      assert.equal(writes[0].opts.durable, true)
+      callback()('second-token', { reason: 'scheduled' })
+      assert.equal(writes.length, 2)
+      assert.equal(writes[1].body.apiTokenReplacesKeychainHash, hash('wrapper-token'))
+      assert.equal(writes[1].opts.durable, false)
+    })
+  }
+
+  it('a saved replacement hash survives a fallback without startup or keychain access', () => {
+    writeFileSync(configFile, JSON.stringify({ apiToken: 'first-token', apiTokenReplacesKeychainHash: hash('wrapper-token') }))
+    buildTokenPersistCallback({ configFile, _isKeychainAvailable: () => false })('second-token')
+    assert.equal(JSON.parse(readFileSync(configFile)).apiTokenReplacesKeychainHash, hash('wrapper-token'))
+    const s = spies({ keychainAvailable: true })
+    buildTokenPersistCallback({ configFile, ...s.seams })('confirmed-token')
+    assert.deepEqual(JSON.parse(s.fileWrites[0].body), {})
+  })
+
+  it('a fallback after a confirmed save uses the last confirmed keychain token', () => {
+    let stored = 'wrapper-token'
+    let readable = true
+    const persist = buildTokenPersistCallback({
+      configFile, keychainTokenHash: hash('wrapper-token'),
+      _isKeychainAvailable: () => readable,
+      _getToken: () => stored,
+      _setToken: token => { stored = token },
+    })
+    persist('confirmed-token')
+    readable = false
+    persist('file-token')
+    assert.equal(JSON.parse(readFileSync(configFile)).apiTokenReplacesKeychainHash, hash('confirmed-token'))
+  })
+
+  for (const token of [undefined, 'replacement-token']) {
+    it(`a direct file ${token ? 'set' : 'removal'} clears the replacement hash`, () => {
+      writeFileSync(configFile, JSON.stringify({ apiTokenReplacesKeychainHash: hash('wrapper-token') }))
+      persistTokenToConfigFile(configFile, token)
+      assert.equal(Object.hasOwn(JSON.parse(readFileSync(configFile)), 'apiTokenReplacesKeychainHash'), false)
+    })
+  }
 
   it('durable removal rewrites an existing token-free file and reports unconfirmed durability', () => {
     writeFileSync(configFile, JSON.stringify({ port: 8765 }))

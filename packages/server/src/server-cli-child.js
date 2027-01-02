@@ -16,7 +16,7 @@
 import { exitAfterPreviewCleanup } from './server-cli/preview-shutdown.js'
 import { existsSync, readFileSync } from 'fs'
 import { isEntryPoint } from './utils/is-entry-point.js'
-import { API_TOKEN_EXPLICIT, mergeConfig } from './config.js'
+import { API_TOKEN_EXPLICIT, API_TOKEN_KEYCHAIN_HASH, mergeConfig } from './config.js'
 import { createLogger } from './logger.js'
 import { configPath } from './config-dir.js'
 
@@ -47,8 +47,9 @@ export function loadChildConfig(path = configFile()) {
   })
   // New supervisors distinguish an explicit launch from a saved-state restart.
   if (process.env.CHROXY_TOKEN_EXPLICIT !== undefined) {
-    return Object.defineProperty({ ...config }, API_TOKEN_EXPLICIT, {
-      value: process.env.CHROXY_TOKEN_EXPLICIT === '1',
+    return Object.defineProperties({ ...config }, {
+      [API_TOKEN_EXPLICIT]: { value: process.env.CHROXY_TOKEN_EXPLICIT === '1' },
+      [API_TOKEN_KEYCHAIN_HASH]: { value: config[API_TOKEN_KEYCHAIN_HASH] },
     })
   }
   return config

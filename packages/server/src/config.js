@@ -42,6 +42,7 @@ const log = createLogger('config')
  */
 const CONFIG_SCHEMA = {
   apiToken: 'string',
+  apiTokenReplacesKeychainHash: 'string',
   port: 'number',
   // Bind address for the server socket. Default (unset) binds 0.0.0.0 so the
   // mobile app / LAN clients can reach it. Set to '127.0.0.1' for a
@@ -1776,6 +1777,11 @@ export function validateConfig(config, verbose = false) {
 }
 
 export const API_TOKEN_EXPLICIT = Symbol('apiTokenExplicit')
+export const API_TOKEN_KEYCHAIN_HASH = Symbol('apiTokenKeychainHash')
+
+export function hashApiToken(token) {
+  return createHash('sha256').update(token).digest('hex')
+}
 
 function isSameFile(a, b) {
   try { return realpathSync.native(a) === realpathSync.native(b) } catch { return resolve(a) === resolve(b) }
@@ -1827,6 +1833,11 @@ export function mergeConfig({ fileConfig = {}, configFilePath = configPath('conf
       const envKey = envKeyForConfig(key)
       if (process.env[envKey] !== undefined) {
         const envValue = parseEnvValue(key, process.env[envKey])
+        if (key === 'apiToken' && envValue && fileConfig.apiToken &&
+            fileConfig.apiTokenReplacesKeychainHash === hashApiToken(envValue)) {
+          setValue(key, fileConfig.apiToken, 'saved token')
+          continue
+        }
         // The service wrapper exports the keychain token as API_TOKEN.
         let fromKeychain = false
         if (key === 'apiToken' && process.env.CHROXY_DAEMON === '1' && envValue &&
@@ -1860,6 +1871,12 @@ export function mergeConfig({ fileConfig = {}, configFilePath = configPath('conf
   Object.defineProperty(merged, API_TOKEN_EXPLICIT, {
     value: sources.apiToken === 'CLI' || sources.apiToken === 'ENV' ||
       (sources.apiToken === 'config file' && !isSameFile(configFilePath, configPath('config.json'))),
+  })
+  // Capture the wrapper export before the CLI copies the chosen token to ENV.
+  Object.defineProperty(merged, API_TOKEN_KEYCHAIN_HASH, {
+    value: process.env.CHROXY_SUPERVISED === '1'
+      ? process.env.CHROXY_KEYCHAIN_TOKEN_HASH
+      : (process.env.CHROXY_DAEMON === '1' && process.env.API_TOKEN ? hashApiToken(process.env.API_TOKEN) : undefined),
   })
   return merged
 }

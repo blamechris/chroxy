@@ -4,6 +4,9 @@ import { EventEmitter } from 'node:events'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync, symlinkSync } from 'node:fs'
 import { dirname, join, relative } from 'node:path'
 import { tmpdir } from 'node:os'
+import { createHash } from 'node:crypto'
+import { execFileSync } from 'node:child_process'
+import { generateServiceWrapper } from '../src/service.js'
 import * as keychain from '../src/keychain.js'
 import { TokenManager } from '../src/token-manager.js'
 import { DISCOVERY_PROTOCOL, connectionForEndpoint } from '../src/discovery-publisher.js'
@@ -24,7 +27,7 @@ mock.module('../src/keychain.js', {
       : { status: keychainToken ? 'found' : 'absent', value: keychainToken },
   },
 })
-const { API_TOKEN_EXPLICIT, mergeConfig } = await import('../src/config.js')
+const { API_TOKEN_EXPLICIT, API_TOKEN_KEYCHAIN_HASH, mergeConfig, validateConfig } = await import('../src/config.js')
 const { loadAndMergeConfig } = await import('../src/cli/shared.js')
 const { Supervisor } = await import('../src/supervisor.js')
 const { loadChildConfig } = await import('../src/server-cli-child.js')
@@ -56,7 +59,7 @@ class FakeSupervisor extends Supervisor {
   }
 }
 
-const envNames = ['API_TOKEN', 'CHROXY_TOKEN_EXPLICIT', 'CHROXY_CONFIG_DIR', 'PORT', 'CHROXY_DAEMON', 'CHROXY_SUPERVISED']
+const envNames = ['API_TOKEN', 'CHROXY_TOKEN_EXPLICIT', 'CHROXY_KEYCHAIN_TOKEN_HASH', 'CHROXY_CONFIG_DIR', 'PORT', 'CHROXY_DAEMON', 'CHROXY_SUPERVISED']
 function withEnv(values, fn) {
   const previous = Object.fromEntries(envNames.map(name => [name, process.env[name]]))
   try {
@@ -143,6 +146,113 @@ describe('supervised saved token resolution', () => {
       ...extra,
     })
   }
+
+  const hash = token => createHash('sha256').update(token).digest('hex')
+
+  it('a matching replacement hash selects the saved token without reading the keychain', () => {
+    process.env.API_TOKEN = 'wrapper-token'
+    keychainError = 'throw'
+    const fileConfig = { apiToken: 'saved-token', apiTokenReplacesKeychainHash: hash('wrapper-token') }
+    assert.equal(validateConfig(fileConfig).valid, true)
+    const config = mergeConfig({ fileConfig })
+    assert.equal(config.apiToken, 'saved-token')
+    assert.equal(config[API_TOKEN_EXPLICIT], false)
+    assert.equal(keychainReads, 0)
+    assert.equal(mergeConfig({ fileConfig, configFilePath: join(dir, 'selected.json') })[API_TOKEN_EXPLICIT], false)
+    for (const marker of [undefined, hash('another-token'), 'invalid']) {
+      const other = mergeConfig({ fileConfig: { ...fileConfig, apiTokenReplacesKeychainHash: marker } })
+      assert.equal(other.apiToken, 'wrapper-token')
+      assert.equal(other[API_TOKEN_EXPLICIT], true)
+    }
+    process.env.CHROXY_DAEMON = '1'
+    writeFileSync(file, JSON.stringify(fileConfig))
+    const cliConfig = mergeConfig({ fileConfig, cliOverrides: { apiToken: 'cli-token' } })
+    assert.equal(cliConfig.apiToken, 'cli-token')
+    const s = new FakeSupervisor(cliConfig)
+    supervisors.push(s)
+    s.startChild()
+    assert.equal(resolved(replacement(s)), 'cli-token')
+    assert.equal(s._child.env.CHROXY_TOKEN_EXPLICIT, '1')
+  })
+
+  it('supervised children retain the wrapper hash when the keychain cannot be read', () => {
+    save(undefined)
+    keychainError = true
+    process.env.API_TOKEN = 'wrapper-token'
+    process.env.CHROXY_DAEMON = '1'
+    const s = new FakeSupervisor(loadAndMergeConfig({ config: file }))
+    supervisors.push(s)
+    s.startChild()
+    const fallback = child => withEnv(child.env, () => {
+      const config = loadChildConfig()
+      return buildTokenPersistCallback({
+        configFile: file, keychainTokenHash: config[API_TOKEN_KEYCHAIN_HASH],
+        _isKeychainAvailable: () => false,
+      })
+    })
+    fallback(s._child)('first-token')
+    const child = replacement(s)
+    assert.equal(resolved(child), 'first-token')
+    assert.equal(child.env.CHROXY_TOKEN_EXPLICIT, '0')
+    assert.equal(withEnv(child.env, () => loadChildConfig()[API_TOKEN_EXPLICIT]), false)
+    assert.equal(withEnv(child.env, () => loadChildConfig()[API_TOKEN_KEYCHAIN_HASH]), hash('wrapper-token'))
+    fallback(child)('second-token')
+    assert.equal(resolved(replacement(s)), 'second-token')
+    assert.equal(JSON.parse(readFileSync(file)).apiTokenReplacesKeychainHash, hash('wrapper-token'))
+  })
+
+  it('a generated service script selects saved tokens across two fallbacks and a confirmed save', { skip: process.platform === 'win32' }, () => {
+    const security = join(dir, 'security')
+    const store = join(dir, 'keychain-token')
+    writeFileSync(store, 'wrapper-token')
+    writeFileSync(security, '#!/bin/sh\n[ "$5" = "api-token" ] || exit 1\ncat "$TEST_KEYCHAIN_FILE"\n', { mode: 0o700 })
+    const probe = join(dir, 'probe.mjs')
+    const source = name => new URL(`../src/${name}`, import.meta.url).href
+    writeFileSync(probe, `
+      import { loadAndMergeConfig } from ${JSON.stringify(source('cli/shared.js'))}
+      import { API_TOKEN_EXPLICIT, API_TOKEN_KEYCHAIN_HASH } from ${JSON.stringify(source('config.js'))}
+      import { buildTokenPersistCallback, resolveStartupApiToken, takeStartupSecrets } from ${JSON.stringify(source('server-cli.js'))}
+      const config = loadAndMergeConfig({ config: process.env.CHROXY_CONFIG_DIR + '/config.json' })
+      const envApiToken = takeStartupSecrets()
+      const chosen = resolveStartupApiToken({ config, envApiToken, noAuth: false })
+      if (process.env.TEST_SAVE_TOKEN) buildTokenPersistCallback({
+        configFile: process.env.CHROXY_CONFIG_DIR + '/config.json',
+        keychainTokenHash: config[API_TOKEN_KEYCHAIN_HASH],
+        _isKeychainAvailable: () => true,
+        _getToken: () => process.env.TEST_CONFIRMED === '1' ? process.env.TEST_SAVE_TOKEN : null,
+        _setToken: () => {},
+      })(process.env.TEST_SAVE_TOKEN, { reason: 'revoke' })
+      console.log(JSON.stringify({ chosen, explicit: config[API_TOKEN_EXPLICIT] }))
+    `)
+    const wrapper = join(dir, 'start.sh')
+    const generated = generateServiceWrapper({ nodePath: process.execPath, chroxyBin: probe, pathValue: process.env.PATH, configDirEnv: dir })
+    assert.ok(generated.includes('/usr/bin/security '))
+    writeFileSync(wrapper, generated.replaceAll('/usr/bin/security ', `'${security}' `))
+    const run = (token, confirmed = false) => JSON.parse(execFileSync('/bin/sh', [wrapper], {
+      env: { ...process.env, API_TOKEN: '', TEST_KEYCHAIN_FILE: store, TEST_SAVE_TOKEN: token || '', TEST_CONFIRMED: confirmed ? '1' : '0', CHROXY_DISABLE_KEYCHAIN: '1' },
+      encoding: 'utf8', timeout: 15000,
+    }).trim().split('\n').at(-1))
+    save(undefined)
+    assert.equal(run('first-file-token').chosen, 'wrapper-token')
+    assert.deepEqual(run('second-file-token'), { chosen: 'first-file-token', explicit: false })
+    assert.deepEqual(run(), { chosen: 'second-file-token', explicit: false })
+    keychainError = true
+    process.env.CHROXY_DAEMON = '1'
+    process.env.API_TOKEN = 'wrapper-token'
+    const config = loadAndMergeConfig({ config: file })
+    const s = new FakeSupervisor(config)
+    supervisors.push(s)
+    s.startChild()
+    assert.equal(resolved(s._child), 'second-file-token')
+    assert.equal(s._child.env.CHROXY_TOKEN_EXPLICIT, '0')
+    assert.equal(resolved(replacement(s)), 'second-file-token')
+    assert.equal(run('confirmed-token', true).chosen, 'second-file-token')
+    const saved = JSON.parse(readFileSync(file))
+    assert.equal(saved.apiToken, undefined)
+    assert.equal(saved.apiTokenReplacesKeychainHash, undefined)
+    writeFileSync(store, 'confirmed-token')
+    assert.equal(run().chosen, 'confirmed-token')
+  })
 
   for (const storage of ['file', 'keychain']) {
     for (const reason of ['revoke', 'scheduled']) {

@@ -19,7 +19,7 @@ import { PushManager } from './push.js'
 import { configPath } from './config-dir.js'
 import { isGitShaRef } from './utils/argv-safety.js'
 import { removeChroxySecretsFromEnv } from './utils/spawn-env.js'
-import { API_TOKEN_EXPLICIT } from './config.js'
+import { API_TOKEN_EXPLICIT, API_TOKEN_KEYCHAIN_HASH } from './config.js'
 import { getTokenStatus, isKeychainAvailable } from './keychain.js'
 
 // #6566: the StartupDisplay connect-block lines that carry the API token —
@@ -244,7 +244,7 @@ export class Supervisor extends EventEmitter {
     try {
       const cfg = JSON.parse(readFileSync(configPath('config.json'), 'utf-8'))
       if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) return { status: 'error' }
-      if (cfg.apiToken) return { status: 'found', value: cfg.apiToken }
+      if (cfg.apiToken) return { status: 'found', value: cfg.apiToken, replacesKeychainHash: cfg.apiTokenReplacesKeychainHash }
     } catch (err) {
       if (err?.code !== 'ENOENT') return { status: 'error' }
     }
@@ -254,9 +254,14 @@ export class Supervisor extends EventEmitter {
   // The explicit token for the next child, or null once a later token was seen.
   _explicitTokenForChild() {
     const explicit = this._explicitApiToken
-    if (!explicit || !this._childHasRun) return explicit
+    if (!this._childHasRun || (!explicit && !this.config[API_TOKEN_KEYCHAIN_HASH])) return explicit
     const before = this._savedTokenAtStart
     const saved = this._readSavedToken()
+    const savedReplacement = saved.replacesKeychainHash && saved.replacesKeychainHash === this.config[API_TOKEN_KEYCHAIN_HASH]
+    if (!explicit) {
+      if (savedReplacement) this._tokenExplicit = false
+      return explicit
+    }
     const unreadable = (status) => status === 'error' || status === 'unavailable'
     if (this._reportedToken && this._reportedToken !== explicit) this._explicitApiToken = null
     // An unchanged unreadable status keeps the explicit token until the child
@@ -264,6 +269,7 @@ export class Supervisor extends EventEmitter {
     else if (unreadable(saved.status)) return saved.status === before.status ? explicit : null
     else if (saved.value && saved.value !== explicit && (unreadable(before.status) || saved.value !== before.value)) this._explicitApiToken = null
     else if (!saved.value && before.value) return null
+    if (!this._explicitApiToken && savedReplacement) this._tokenExplicit = false
     return this._explicitApiToken
   }
 
@@ -626,6 +632,8 @@ export class Supervisor extends EventEmitter {
     }
 
     delete childEnv.API_TOKEN
+    delete childEnv.CHROXY_KEYCHAIN_TOKEN_HASH
+    if (this.config[API_TOKEN_KEYCHAIN_HASH]) childEnv.CHROXY_KEYCHAIN_TOKEN_HASH = this.config[API_TOKEN_KEYCHAIN_HASH]
     // A later saved token replaces the explicit one; the child reads it itself.
     const explicitToken = this._explicitTokenForChild()
     if (explicitToken) childEnv.API_TOKEN = explicitToken

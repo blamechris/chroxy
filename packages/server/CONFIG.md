@@ -93,6 +93,7 @@ of `~/.chroxy/config.json` regardless of which group it appears in.
 | Key | Type | CLI Flag | Environment Variable | Description |
 |-----|------|----------|---------------------|-------------|
 | `apiToken` | string | - | `API_TOKEN` | Authentication token for clients |
+| `apiTokenReplacesKeychainHash` | string | - | - | SHA-256 hex of the keychain token replaced by a saved file token; only a matching `API_TOKEN` yields to that file token |
 | `port` | number | - | `PORT` | Local WebSocket port (default: 8765). Range `1`–`65535`. |
 | `host` | string | `--host <address>` | `CHROXY_HOST` | Bind address for the server socket. Unset binds `0.0.0.0` (all interfaces) so the mobile app / LAN clients can reach it. Set to `127.0.0.1` for a loopback-only bind that keeps auth enabled — opt-in defence-in-depth for single-device setups. `--no-auth` always forces loopback regardless of this key. When bound to loopback the mDNS `_chroxy._tcp` advertisement is suppressed (the server is not LAN-reachable). |
 | `cwd` | string | `--cwd <path>` | `CHROXY_CWD` | Working directory (CLI mode) |

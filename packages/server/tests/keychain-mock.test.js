@@ -154,23 +154,38 @@ if (typeof mock.module !== 'function') {
       })
 
       it('returns migrated:true when keychain write succeeds', () => {
+        let stored
         cpMock.execFileSync.mock.mockImplementation((cmd, args) => {
           // isKeychainAvailable → success
           if (args && args[0] === 'help') return ''
           // getToken → not found
           if (args && args[0] === 'find-generic-password') {
+            if (stored) return stored
             throw new Error('not found')
           }
+          if (args && args[0] === 'add-generic-password') stored = 'my-secret-token'
           // setToken → success
           return ''
         })
 
-        const config = { apiToken: 'my-secret-token', port: 8765 }
+        const config = { apiToken: 'my-secret-token', apiTokenReplacesKeychainHash: 'a'.repeat(64), port: 8765 }
         const result = keychain.migrateToken(config, 'test-service')
 
         assert.equal(result.migrated, true, 'should return migrated:true on success')
         assert.equal(result.config.apiToken, undefined, 'token removed from config')
+        assert.equal(result.config.apiTokenReplacesKeychainHash, undefined, 'replacement hash removed with token')
         assert.equal(result.config.port, 8765, 'other config keys preserved')
+      })
+
+      it('retains the file token and hash when migration cannot be confirmed', () => {
+        cpMock.execFileSync.mock.mockImplementation((cmd, args) => {
+          if (args?.[0] === 'find-generic-password') throw new Error('read unavailable')
+          return ''
+        })
+        const config = { apiToken: 'file-token', apiTokenReplacesKeychainHash: 'a'.repeat(64) }
+        const result = keychain.migrateToken(config)
+        assert.equal(result.migrated, false)
+        assert.equal(result.config, config)
       })
     })
 
