@@ -499,8 +499,186 @@ function attemptHarness(t, decide, gitOpts = {}, roles = ROLES_CODEX, config = {
     return settled
   }
   const calls = (name) => gitOps.calls.filter((c) => c.name === name).map((c) => c.arg)
-  return { mgr, sm, gitOps, record, start, calls }
+  return { mgr, sm, gitOps, record, start, calls, driver, ledger }
 }
+
+// Hold a real TurnDriver turn at the fake session. The second subtask, when
+// present, opens the same unsupported-handoff gate a user can fail the run at.
+function heldAuditTurn(t, kind, withGate = false) {
+  const entered = Promise.withResolvers()
+  const decide = implementDecider('audit')
+  const h = attemptHarness(t, turn => {
+    if (turn.kind === kind) { entered.resolve(); return null }
+    const reply = decide(turn)
+    if (withGate && turn.kind === 'epic_plan') {
+      reply.subtasks.push({ title: 'B', goal: 'implement', role: 'implement' })
+    }
+    return reply
+  })
+  h.gitOps.requiresHostGit = true
+  const usage = []
+  h.ledger.recordTurnUsage = (_, entry) => usage.push(entry)
+  const reply = (sessionId, text) => {
+    h.sm.emit('session_event', { sessionId, event: 'stream_delta', data: { messageId: 'held', delta: text } })
+    h.sm.emit('session_event', { sessionId, event: 'result', data: { cost: 0.37, usage: { input_tokens: 7 } } })
+  }
+  return { ...h, entered: entered.promise, usage, reply }
+}
+
+for (const [terminal, kind, role] of [
+  ['failed', 'plan_of_attack', 'worker.audit'],
+  ['cancelled', 'poa_review', 'architect.review'],
+]) {
+  test(`late decision: ${terminal} charges ${role} once without a repair`, async t => {
+    const h = heldAuditTurn(t, kind, true)
+    const { payload: { runId, gate } } = await h.start()
+    assert.equal(gate.handoffUnsupported, true)
+    await h.entered
+    const { session, sessionId } = h.sm.created[role === 'worker.audit' ? 1 : 0]
+    const sends = session.sends.length
+    assert.equal(session.lastKind, kind)
+    // A failed best-effort release can leave the old session addressable.
+    // The manager must not rely on a missing session to suppress repairs.
+    const destroy = h.sm.destroySession.bind(h.sm)
+    h.sm.destroySession = id => {
+      if (id === sessionId) throw new Error('synthetic release failure')
+      destroy(id)
+    }
+    if (terminal === 'failed') await h.mgr.resolveGate(runId, gate.gateId, { decision: 'reject' })
+    else await h.mgr.runAction(runId, 'cancel')
+    assert.equal(h.record.status, terminal)
+    const seq = h.record.lastSeq
+    h.reply(sessionId, 'missing decision')
+    await new Promise(setImmediate)
+    assert.equal(session.sends.length, sends, 'no repair on a retired run')
+    const charged = h.usage.filter(entry => entry.data.cost === 0.37)
+    assert.equal(charged.length, 1)
+    assert.equal(charged[0].role, role)
+    assert.equal(charged[0].sessionId, sessionId)
+    assert.equal(charged[0].subtaskId, role === 'worker.audit' ? h.record.subtasks[0].subtaskId : null)
+    assert.equal(h.record.lastSeq, seq)
+  })
+}
+
+test('late decision: a valid review settled just before Cancel keeps its charge but cannot redelegate', async t => {
+  const h = heldAuditTurn(t, 'result_review')
+  const reviews = []
+  h.ledger.recordCommitteeReview = (_, __, entry) => reviews.push(entry.phase)
+  const { runId } = h.mgr.createAndStartRun({ goal: 'Audit', cwd: '/repo', autoApprovePlan: true })
+  await h.entered
+  h.reply(h.sm.created[0].sessionId, fenced({ kind: 'result_review', verdict: 'redelegate' }))
+  await h.mgr.runAction(runId, 'cancel')
+  await new Promise(setImmediate)
+  assert.deepEqual(h.usage.filter(e => e.turnLabel === 'result_review').map(e => e.role), ['architect.review'])
+  assert.deepEqual(reviews, ['plan'])
+  assert.equal(h.sm.created.length, 2)
+  assert.equal(h.record.status, 'cancelled')
+})
+
+test('late decision: a queued repair loses admission when its run ends', async t => {
+  const h = heldAuditTurn(t, 'plan_of_attack')
+  const { runId } = h.mgr.createAndStartRun({ goal: 'Audit', cwd: '/repo', autoApprovePlan: true })
+  await h.entered
+  const { sessionId, session } = h.sm.created[1]
+  const queued = Promise.withResolvers()
+  session.sendMessage = (_, __, opts) => { queued.resolve(opts.admitAtFlush ?? (() => true)) }
+  h.reply(sessionId, 'missing decision')
+  const admit = await queued.promise
+  assert.equal(admit(), true)
+  await h.mgr.runAction(runId, 'cancel')
+  assert.equal(admit(), false)
+  assert.deepEqual(h.usage.filter(e => e.turnLabel === 'poa').map(e => e.data.cost), [0.37])
+})
+
+test('late decision: a live audit can repair, account both attempts and complete', async t => {
+  const decide = implementDecider('audit')
+  const h = attemptHarness(t, turn => turn.kind === 'poa_review' && turn.n === 1 ? 'invalid' : decide(turn))
+  const usage = []
+  h.ledger.recordTurnUsage = (_, entry) => usage.push(entry)
+  const reports = []
+  h.ledger.writeReport = (_, report) => reports.push(report)
+  assert.equal((await h.start()).event, 'run_completed')
+  assert.equal(h.sm.created[0].session.kindCalls.poa_review, 2)
+  assert.deepEqual(usage.filter(e => e.turnLabel === 'poa_review').map(e => e.role), ['architect.review', 'architect.review'])
+  assert.equal(reports.length, 1)
+  assert.match(reports[0].markdown, /# Done/)
+})
+
+for (const boundary of ['result', 'architect release']) {
+  test(`late decision: disposal at synthesis ${boundary} prevents report and completion`, async t => {
+    const h = heldAuditTurn(t, 'synthesis')
+    const events = []
+    h.ledger.writeReport = () => events.push('report')
+    h.mgr.createAndStartRun({ goal: 'Audit', cwd: '/repo', autoApprovePlan: true })
+    await h.entered
+    assert.equal(h.record.status, 'synthesizing')
+    const { sessionId } = h.sm.created[0]
+    const seq = h.record.lastSeq
+    const dispose = () => {
+      for (const name of ['run_delta', 'run_completed', 'run_failed']) h.mgr.on(name, () => events.push(name))
+      const drained = h.mgr.dispose()
+      h.driver.dispose()
+      return drained
+    }
+    const released = Promise.withResolvers()
+    if (boundary === 'architect release') {
+      const destroy = h.sm.destroySession.bind(h.sm)
+      h.sm.destroySession = id => { destroy(id); released.resolve(dispose()) }
+    }
+    h.reply(sessionId, fenced({ kind: 'synthesis', reportMarkdown: '# Late' }))
+    if (boundary === 'result') await dispose()
+    else await released.promise
+    await new Promise(setImmediate)
+    assert.deepEqual(h.usage.filter(e => e.turnLabel === 'synthesis').map(e => e.data.cost), [0.37])
+    assert.deepEqual(events, [])
+    assert.equal(h.record.lastSeq, seq)
+    assert.equal(h.record.status, 'synthesizing')
+    assert.ok(!h.mgr.getRunSnapshot(h.record.runId).run.report)
+  })
+}
+
+test('late decision: a delayed synthesis continuation cannot touch the ledger after disposal drains', async t => {
+  const h = heldAuditTurn(t, 'synthesis')
+  const held = Promise.withResolvers()
+  const resume = Promise.withResolvers()
+  const drive = h.driver.driveTurn.bind(h.driver)
+  h.driver.driveTurn = async (...args) => {
+    const result = await drive(...args)
+    if (args[2].label === 'synthesis') { held.resolve(); await resume.promise }
+    return result
+  }
+  h.mgr.createAndStartRun({ goal: 'Audit', cwd: '/repo', autoApprovePlan: true })
+  await h.entered
+  h.reply(h.sm.created[0].sessionId, fenced({ kind: 'synthesis', reportMarkdown: '# Late' }))
+  await held.promise
+  const drained = h.mgr.dispose()
+  h.driver.dispose()
+  await drained
+  const calls = []
+  for (const method of ['recordTurnUsage', 'getRun', 'setStatus', 'writeReport']) {
+    h.ledger[method] = () => calls.push(method)
+  }
+  resume.resolve()
+  await new Promise(setImmediate)
+  assert.deepEqual(calls, [])
+})
+
+test('late decision: disposal does not wait for held synthetic branch setup', async t => {
+  const h = attemptHarness(t, implementDecider())
+  const entered = Promise.withResolvers()
+  const resume = Promise.withResolvers()
+  h.gitOps.branchExists = () => { entered.resolve(); return resume.promise }
+  h.mgr.createAndStartRun({ goal: 'Implement', cwd: '/repo', autoApprovePlan: true })
+  await entered.promise
+  const drained = h.mgr.dispose()
+  h.driver.dispose()
+  await drained
+  const seq = h.record.lastSeq
+  resume.resolve({ exists: false })
+  await new Promise(setImmediate)
+  assert.equal(h.record.lastSeq, seq)
+  assert.deepEqual(h.calls('createBranch'), [])
+})
 
 function redelegateOnce(phase) {
   const approve = implementDecider()

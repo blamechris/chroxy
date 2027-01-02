@@ -158,6 +158,7 @@ export class OrchestrationManager extends EventEmitter {
     // handle `dispose()` could neither wait for it nor tell it the manager is
     // gone. Each entry removes itself when it settles (it never rejects).
     this._starts = new Set()
+    this._usageClosed = false
     this._reports = new Map() // runId -> the architect's synthesis narrative markdown
     this._reportDocs = new Map() // runId -> { json, markdown } — the persisted M-4 report artifacts
     this._maxReports = 32
@@ -191,12 +192,9 @@ export class OrchestrationManager extends EventEmitter {
   }
 
   /**
-   * Tear the engine down. Everything that stops the manager from touching its
-   * collaborators happens SYNCHRONOUSLY, before this returns: `_disposed` is set
-   * first, and `_failRun`, the background-start handlers and `startRun`'s
-   * post-plan continuation all check it (#7142). So a start still in flight
-   * when the manager goes away can no longer journal onto — or log through — a
-   * torn-down ledger/log, whether or not the caller waits.
+   * Stop advancing runs synchronously. Already-settled turns may still record
+   * spend while starts unwind, until the owner can close the ledger. Do not
+   * wait for worker teardown, Git or synthesis to finish.
    *
    * The returned promise resolves once every backgrounded start has settled.
    * An in-flight start only settles when its architect turn does, and the turn
@@ -212,7 +210,7 @@ export class OrchestrationManager extends EventEmitter {
     if (this._onSessionFreed && typeof this._sm.off === 'function') this._sm.off('session_destroyed', this._onSessionFreed)
     this._onSessionFreed = null
     this._gate?.dispose?.()
-    return Promise.allSettled([...this._starts]).then(() => undefined)
+    return Promise.allSettled([...this._starts]).then(() => { this._usageClosed = true })
   }
 
   // --- status writes: the FSM choke point (#6732) --------------------------
@@ -504,7 +502,7 @@ export class OrchestrationManager extends EventEmitter {
   // --- scheduler -----------------------------------------------------------
 
   _schedule(run) {
-    if (run.cancelled) return
+    if (!this._canAdvanceWorker(run)) return
     // `resource_paused` (#6733) is a STALL, not a stop — the scheduler MUST be
     // able to re-enter it, both when a freed session slot re-arms it and when a
     // gate resolution retires the last pending subtask while it is stalled.
@@ -540,6 +538,7 @@ export class OrchestrationManager extends EventEmitter {
       const st = run.subtasks.get(subtaskId)
       st.state = 'active'
       this._runSubtask(run, subtaskId).catch((err) => {
+        if (!this._canAdvanceWorker(run)) return
         // #7038 — a DELIBERATE stop is not a crash. TurnDriver already gives an
         // interrupt its own code (TURN_STOPPED, #7009) and run-model already
         // declares an `interrupted` node state; this arm mapped every thrown
@@ -768,12 +767,15 @@ export class OrchestrationManager extends EventEmitter {
   async _synthesize(run) {
     this._setRunStatus(run, 'synthesizing')
     const { decision } = await this._driveDecision(run, run.architectSessionId, buildSynthesisPrompt({ goal: run.goal, results: run.results }), 'synthesis', 'synthesis', null)
-    // Keep the architect's narrative in memory (it feeds the persisted report).
-    this._rememberReport(run.runId, decision.reportMarkdown)
+    if (!this._canAdvanceWorker(run)) return
     await this._destroySession(run, run.architectSessionId)
+    if (!this._canAdvanceWorker(run)) return
     // Remove the integration worktree; its branch (the run's output) is kept.
     const integrationBranch = run.integration?.branch ?? null
     await this._cleanupIntegration(run)
+    if (!this._canAdvanceWorker(run)) return
+    // Publish the narrative only once the run can still complete.
+    this._rememberReport(run.runId, decision.reportMarkdown)
     this._setRunStatus(run, 'completed')
     // M-4: derive + persist report.{json,md} (metrics report with the synthesis
     // narrative prepended) so the artifact survives restarts.
@@ -883,8 +885,13 @@ export class OrchestrationManager extends EventEmitter {
     let attempt = 0
     let currentPrompt = prompt
     let lastError = null
+    // Teardown can release the session before its terminal accounting arrives.
+    // Keep the original role for spend, but recheck ownership for every send.
+    const owner = run.ownedSessions.get(sessionId)
+    const admit = () => !!owner && this._canAdvanceWorker(run) && run.ownedSessions.get(sessionId) === owner
+    const roleClass = owner?.role
     const recordUsageUnsafe = (result, terminalEvent = 'result') => {
-      const roleClass = run.ownedSessions.get(sessionId)?.role ?? null
+      if (this._usageClosed) return
       // dotted ledger role: architect plan/synthesis vs architect.review, worker.audit
       const ledgerRole = roleClass === 'architect'
         ? (turnLabel === 'poa_review' || turnLabel === 'result_review' ? 'architect.review' : 'architect')
@@ -905,9 +912,10 @@ export class OrchestrationManager extends EventEmitter {
     // Skip null/empty synthetic stalls using the same token normalization as the
     // ledger reducer.
     while (attempt <= this._cfg.maxParseRetries) {
+      if (!admit()) throw new TurnError('NOT_ADMITTED', 'The run no longer owns this turn')
       let turn
       try {
-        turn = await this._driver.driveTurn(sessionId, currentPrompt, { label: turnLabel, timeoutMs: this._cfg.turnTimeoutMs,
+        turn = await this._driver.driveTurn(sessionId, currentPrompt, { label: turnLabel, timeoutMs: this._cfg.turnTimeoutMs, admit,
           // #9147: spend that arrives while a TURN_TIMEOUT drains (a bare `stopped`
           // carries none, see TurnDriver.driveTurn). TurnDriver delivers it at most once and never to the next turn.
           onLateUsage: (result, terminalEvent) => { if (hasSpend(result)) recordUsage(result, terminalEvent) },

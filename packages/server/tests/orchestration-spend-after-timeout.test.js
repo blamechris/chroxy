@@ -74,7 +74,8 @@ function fixture(t, { role = 'audit', label = 'execute', priceTurn, maxParseRetr
   const manager = new OrchestrationManager({
     sessionManager: sm, ledger, turnDriver: driver, gitOps: {}, log, config: { maxParseRetries, turnTimeoutMs },
   })
-  const run = { runId, ownedSessions: new Map([['s1', { role, subtaskId }]]) }
+  const run = { runId, phase: 'executing', ownedSessions: new Map([['s1', { role, subtaskId }]]) }
+  manager._runs.set(runId, run)
   const events = []
   const budgets = []
   ledger.on('run_event', (event) => events.push(event))
