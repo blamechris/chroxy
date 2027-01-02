@@ -4869,6 +4869,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn lifetime_refused_user_start_ends_only_its_own_attempts_supervision() {
+        let _attempts = lock_or_recover(&crate::window::ATTEMPT_TEST_LOCK);
         let host = LifetimeFixture::new(|_, _| {});
         let epoch = host.epoch();
         let old = crate::window::begin_attempt();

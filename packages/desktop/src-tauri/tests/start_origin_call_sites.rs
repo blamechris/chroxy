@@ -124,6 +124,13 @@ fn every_refused_user_start_ends_the_older_supervision() {
 }
 
 #[test]
+fn the_startup_timeout_uses_its_last_look() {
+    // A second look could consume a real exit and then report only the timeout.
+    let body = fn_body(&read("src/lib.rs"), "monitor_startup_with");
+    assert!(body.matches("has_live_child()").count() == 1, "one look per second, and the timeout uses the last one");
+}
+
+#[test]
 fn a_spawned_server_records_its_start_time() {
     let server = squash(&read("src/server.rs"));
     assert!(server.contains("self.child = Some(child); self.child_started = Some(Instant::now());"), "the port-conflict rule needs the real start time");
