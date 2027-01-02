@@ -16,7 +16,9 @@ import { readBoundedFile, readBoundedJson } from './utils/small-file.js'
 import { writeConnectionInfo, removeConnectionInfo, getConnectionInfoPath } from './connection-info.js'
 import { NON_TERMINAL_PAIRING_NOTE, maskToken, urlForNonTerminal } from './server-cli/startup-display.js'
 import { PushManager } from './push.js'
-import { configPath } from './config-dir.js'
+import { configDir, configPath } from './config-dir.js'
+import { checkRollbackTarget } from './state-lock-protocol.js'
+import { DAEMON_EXIT_LOCKED, DAEMON_EXIT_UNSUPPORTED, DAEMON_EXIT_LOCK_ERROR } from './daemon-exit-codes.js'
 import { isGitShaRef } from './utils/argv-safety.js'
 import { removeChroxySecretsFromEnv } from './utils/spawn-env.js'
 import { probeRuntime, formatRuntimeRefusal } from './runtime-preflight.js'
@@ -44,7 +46,7 @@ function defaultPidFile() {
 const DRAIN_TIMEOUT = 30000
 const PUBLISH_RETRY_MS = 5000
 const RESTART_BACKOFFS = [2000, 2000, 3000, 3000, 5000, 5000, 8000, 8000, 10000, 10000]
-const DEPLOY_CRASH_WINDOW = 60000
+const DEPLOY_STABLE_MS = 60000
 const MAX_DEPLOY_FAILURES = 3
 const MAX_STANDBY_EADDRINUSE_RETRIES = 20
 const STANDBY_EADDRINUSE_RETRY_DELAY_MS = 500
@@ -119,16 +121,15 @@ export class Supervisor extends EventEmitter {
     this._restartScheduledAt = null
     this._restartDelayMs = null
     this._restartTimer = null
-    // #6027: deploy-window reset timer. Instance-scoped (was a startChild-local
-    // closure var) so shutdown()/teardown can clear it — otherwise a child that
-    // goes ready but never exits leaves a ~DEPLOY_CRASH_WINDOW timer pending.
-    this._deployResetTimer = null
     this._log = createLogger('supervisor')
 
     // Deploy rollback tracking
     this._nodeArgs = [...process.execArgv]
-    this._lastDeployTimestamp = 0
-    this._deployFailureCount = 0
+    this._deployAttempt = null
+    this._retiringChildren = new WeakSet()
+    this._rollbackHeads = new Set()
+    this._rollbackHeadUnknown = false
+    this._rememberDeployHead()
 
     this._metrics = {
       startedAt: Date.now(),
@@ -140,6 +141,16 @@ export class Supervisor extends EventEmitter {
     }
 
     this._pushStoragePath = config.pushStoragePath || configPath('push-tokens.json')
+  }
+
+  _rememberDeployHead() {
+    try {
+      const head = execFileWithGitConfigSync('git', ['rev-parse', '--verify', 'HEAD^{commit}'], { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
+      if (!head) throw new Error('Missing HEAD')
+      this._rollbackHeads.add(head)
+    } catch {
+      this._rollbackHeadUnknown = true
+    }
   }
 
   _publishDiscovery() {
@@ -161,6 +172,7 @@ export class Supervisor extends EventEmitter {
         tunnelDegraded: this._tunnelDegraded,
         startedAt: new Date(this._metrics.startedAt).toISOString(),
         pid: process.pid,
+        supervisorRollbackFloor: 1,
       }))
     } catch (err) {
       this._log.error(`Failed to publish connection info: ${err?.message || err}`)
@@ -650,6 +662,7 @@ export class Supervisor extends EventEmitter {
     childEnv.CHROXY_SUPERVISOR_STDOUT_TTY = this._stdoutIsTerminal() ? '1' : '0'
     this._log.info(`Starting server child (attempt ${this._restartCount + 1})`)
     this._metrics.childStartedAt = Date.now()
+    this._rememberDeployHead()
 
     this._child = this._fork(childScript, [], {
       env: childEnv,
@@ -659,6 +672,7 @@ export class Supervisor extends EventEmitter {
     this._childHasRun = true
 
     const child = this._child
+    const deployAttempt = this._deployAttempt
     this._childConnectionInfo = null
     this._apiToken = null
     let stdoutRl, stderrRl
@@ -716,18 +730,13 @@ export class Supervisor extends EventEmitter {
         this._stopStandbyServer()
         this.emit('child_ready')
 
-        // Only reset deploy failure count after child survives past the crash window
-        if (this._lastDeployTimestamp > 0 && this._deployFailureCount > 0) {
-          const remaining = DEPLOY_CRASH_WINDOW - (Date.now() - this._lastDeployTimestamp)
-          if (remaining > 0) {
-            this._deployResetTimer = setTimeout(() => {
-              this._deployResetTimer = null
-              this._deployFailureCount = 0
-              this._log.info('Deploy crash window passed, resetting failure count')
-            }, remaining)
-          } else {
-            this._deployFailureCount = 0
-          }
+        if (deployAttempt && this._deployAttempt === deployAttempt && !this._retiringChildren.has(child)) {
+          clearTimeout(deployAttempt.stableTimer)
+          deployAttempt.stableTimer = setTimeout(() => {
+            if (this._child !== child || this._deployAttempt !== deployAttempt || this._retiringChildren.has(child)) return
+            this._deployAttempt = null
+            this._log.info('Deploy child stayed ready for 60s, clearing validation')
+          }, DEPLOY_STABLE_MS)
         }
       }
 
@@ -743,6 +752,8 @@ export class Supervisor extends EventEmitter {
       // any uncaught throw in the handler is logged rather than becoming an
       // unhandled promise rejection (EventEmitter does not observe returned promises).
       void (async () => {
+        if (this._child !== child) return
+        const wasReady = this._childReady
         this._ownsDiscovery = false
         this._apiToken = null
         this._legacyDiscoveryWatcher?.()
@@ -752,7 +763,10 @@ export class Supervisor extends EventEmitter {
         removeConnectionInfo(process.pid)
         stdoutRl?.close()
         stderrRl?.close()
-        if (this._deployResetTimer) { clearTimeout(this._deployResetTimer); this._deployResetTimer = null }
+        if (deployAttempt) {
+          clearTimeout(deployAttempt.stableTimer)
+          deployAttempt.stableTimer = null
+        }
         const childUptimeMs = this._metrics.childStartedAt ? Date.now() - this._metrics.childStartedAt : 0
         this._child = null
         this._childReady = false
@@ -762,6 +776,24 @@ export class Supervisor extends EventEmitter {
         if (this._shuttingDown) return
 
         this._log.info(`Server child exited (code ${code}, signal ${signal})`)
+        if (!wasReady && !signal) {
+          const dir = configDir()
+          const message = {
+            [DAEMON_EXIT_LOCKED]: `Another Chroxy server is already using this data folder (${dir}). Stop it, then start Chroxy again.`,
+            [DAEMON_EXIT_UNSUPPORTED]: `Chroxy can't lock its data folder (${dir}) on this system, so it did not start. The server log has the reason.`,
+            [DAEMON_EXIT_LOCK_ERROR]: `Chroxy couldn't open the lock file in ${dir}. Check the folder's permissions and free space.`,
+          }[code]
+          if (message) {
+            this._shuttingDown = true
+            this._log.error(message)
+            this._stopStandbyServer()
+            try { await this._tunnel?.stop() } finally {
+              this._removeDiscovery()
+              this._exit(code)
+            }
+            return
+          }
+        }
         this._restartCount++
         this._metrics.totalRestarts++
         this._metrics.consecutiveRestarts = this._restartCount
@@ -770,16 +802,14 @@ export class Supervisor extends EventEmitter {
         this.emit('child_exit', { code, signal })
 
         // Deploy crash detection
-        const timeSinceDeploy = Date.now() - this._lastDeployTimestamp
-        if (this._lastDeployTimestamp > 0 && timeSinceDeploy < DEPLOY_CRASH_WINDOW) {
-          this._deployFailureCount++
-          this._log.error(`Deploy crash detected (${this._deployFailureCount}/${MAX_DEPLOY_FAILURES}) — child lasted ${Math.round(childUptimeMs / 1000)}s`)
+        if (deployAttempt && this._deployAttempt === deployAttempt && !this._retiringChildren.has(child)) {
+          deployAttempt.failures++
+          this._log.error(`Deploy crash detected (${deployAttempt.failures}/${MAX_DEPLOY_FAILURES}) — child lasted ${Math.round(childUptimeMs / 1000)}s`)
 
-          if (this._deployFailureCount >= MAX_DEPLOY_FAILURES) {
+          if (deployAttempt.failures >= MAX_DEPLOY_FAILURES) {
             this._log.error('Max deploy failures reached, attempting rollback')
             if (this._rollbackToKnownGood()) {
-              this._deployFailureCount = 0
-              this._lastDeployTimestamp = 0
+              this._deployAttempt = null
               this._restartCount = 0
               this._startStandbyServer()
               this._restartScheduledAt = Date.now()
@@ -1023,7 +1053,10 @@ export class Supervisor extends EventEmitter {
       this._probeAbort = null
     }
 
-    this._lastDeployTimestamp = Date.now()
+    this._rememberDeployHead()
+    clearTimeout(this._deployAttempt?.stableTimer)
+    this._deployAttempt = { id: Symbol('deploy'), failures: 0, stableTimer: null }
+    this._retiringChildren.add(child)
     this._draining = true
     this._log.info('Graceful restart: sending drain to child')
     this._child.send({ type: 'drain', timeout: DRAIN_TIMEOUT })
@@ -1137,6 +1170,15 @@ export class Supervisor extends EventEmitter {
         return false
       }
 
+      const git = (args) => execFileWithGitConfigSync('git', args, { encoding: 'utf-8', cwd: repoRoot, stdio: ['ignore', 'pipe', 'pipe'] })
+      const floor = this._rollbackHeadUnknown
+        ? { ok: false, reason: 'cannot-tell' }
+        : [...this._rollbackHeads].map(fromSha => checkRollbackTarget({ fromSha, toSha: refFullSha, git })).find(result => !result.ok)
+      if (floor) {
+        this._log.error(`Rollback refused: ${floor.reason}`)
+        return false
+      }
+
       let originalBranch = 'unknown'
       try {
         originalBranch = execFileWithGitConfigSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { encoding: 'utf-8', cwd: repoRoot }).trim()
@@ -1164,7 +1206,7 @@ export class Supervisor extends EventEmitter {
     if (this._runtimeProbe) await this._runtimeProbe.catch(() => {})
     if (this._heartbeatInterval) clearInterval(this._heartbeatInterval)
     if (this._restartTimer) clearTimeout(this._restartTimer)
-    if (this._deployResetTimer) { clearTimeout(this._deployResetTimer); this._deployResetTimer = null }
+    clearTimeout(this._deployAttempt?.stableTimer)
     // #6022: a SIGINT/SIGTERM during the terminal-down grace window pre-empts it
     // — drop the pending exit(1) timer; the shutdown path below exits(0) cleanly.
     if (this._terminalDownTimer) { clearTimeout(this._terminalDownTimer); this._terminalDownTimer = null }

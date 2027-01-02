@@ -6,6 +6,7 @@ import { join } from 'path'
 import { configDir } from './shared.js'
 import { isWindows } from '../platform.js'
 import { isGitShaRef } from '../utils/argv-safety.js'
+import { readBoundedJson } from '../utils/small-file.js'
 
 const SERVER_SRC_PATHSPEC = 'packages/server/src/'
 
@@ -140,6 +141,18 @@ export function registerDeployCommand(program) {
         if (options.dryRun) {
           console.log('[deploy] Dry run complete. No restart performed.')
           return
+        }
+
+        const protocol = execFileSync('git', ['ls-tree', '--full-tree', '--name-only', 'HEAD', '--', 'packages/server/state-lock-protocol'], { encoding: 'utf-8' }).trim()
+        if (protocol) {
+          const connection = readBoundedJson(join(configDir(), 'connection.json'))
+          const pid = existsSync(PID_FILE) ? Number(readFileSync(PID_FILE, 'utf-8').trim()) : NaN
+          if (connection.state !== 'ok' || connection.value.supervisorRollbackFloor !== 1 ||
+              !Number.isSafeInteger(pid) || pid <= 0 || connection.value.pid !== pid) {
+            console.error('This update needs a full restart. Stop Chroxy and start it again instead of using `chroxy deploy`.')
+            process.exitCode = 1
+            return
+          }
         }
 
         // 4. Tag known-good commit

@@ -217,9 +217,9 @@ describe('Supervisor', () => {
       s._shuttingDown = true
       s._legacyDiscoveryWatcher?.()
       if (s._heartbeatInterval) clearInterval(s._heartbeatInterval)
-      // #6027: a child that went ready (deploy window) but never exited leaves
-      // _deployResetTimer pending; the exit handler that would clear it never ran.
-      if (s._deployResetTimer) { clearTimeout(s._deployResetTimer); s._deployResetTimer = null }
+      // Clear child validation and restart timers when a test keeps its child alive.
+      clearTimeout(s._deployAttempt?.stableTimer)
+      clearTimeout(s._restartTimer)
       s._stopStandbyServer()
     }
     supervisors = []
@@ -972,7 +972,7 @@ describe('Supervisor', () => {
       assert.deepEqual(child.send.mock.calls.map(c => c.arguments[0].type), ['drain'], 'healthy control must drain')
       child.send.mock.resetCalls()
       supervisor._draining = false
-      supervisor._lastDeployTimestamp = 12345
+      supervisor._deployAttempt = { id: Symbol('prior'), failures: 1, stableTimer: null }
       const before = process.env.NODE_OPTIONS
       process.env.NODE_OPTIONS = '--require /missing/preload.cjs'
       try {
@@ -983,7 +983,7 @@ describe('Supervisor', () => {
       }
       assert.equal(child.send.mock.calls.length, 0, 'the running child must not be drained')
       assert.equal(supervisor._draining, false)
-      assert.equal(supervisor._lastDeployTimestamp, 12345, 'refusal preserves prior crash window')
+      assert.equal(supervisor._deployAttempt.failures, 1, 'refusal preserves prior validation')
     })
 
     it('shares explicit fork flags with preflight and keeps inspector out of the probe', async () => {
@@ -1002,7 +1002,7 @@ describe('Supervisor', () => {
       writeFileSync(preload, "console.log('healthy preload')")
       await supervisor.restartChild()
       assert.equal(child.send.mock.calls.length, 1, 'healthy noisy preload and inspector permit drain')
-      assert.ok(supervisor._lastDeployTimestamp > 0, 'authorized drain starts deploy crash window')
+      assert.equal(supervisor._deployAttempt.failures, 0, 'authorized drain starts fresh validation')
       child.simulateDrainComplete()
       child.simulateExit(0, 'SIGTERM')
     })
@@ -1017,12 +1017,12 @@ describe('Supervisor', () => {
     })
 
     for (const failure of ['unsupported version', 'probe exception']) {
-      it(`preserves the child and crash window after ${failure}`, async () => {
+      it(`preserves the child and deploy attempt after ${failure}`, async () => {
         const { supervisor, tmpDir } = setup()
         supervisor.startChild()
         const child = supervisor.lastChild
         child.simulateReady()
-        const priorDeploy = supervisor._lastDeployTimestamp = Date.now()
+        const priorDeploy = supervisor._deployAttempt = { id: Symbol('prior'), failures: 1, stableTimer: null }
         const before = existsSync(join(tmpDir, 'known-good-ref'))
         supervisor._preflight = async () => {
           if (failure === 'probe exception') throw new Error('test probe exception')
@@ -1033,7 +1033,7 @@ describe('Supervisor', () => {
         assert.equal(child.kill.mock.calls.length, 0)
         assert.equal(supervisor._child, child)
         assert.equal(supervisor._draining, false)
-        assert.equal(supervisor._lastDeployTimestamp, priorDeploy)
+        assert.equal(supervisor._deployAttempt, priorDeploy)
         assert.equal(existsSync(join(tmpDir, 'known-good-ref')), before)
         supervisor._preflight = async () => ({ ok: true })
         await supervisor.restartChild()
@@ -1082,12 +1082,12 @@ describe('Supervisor', () => {
       const restart = supervisor.restartChild.bind(supervisor)
       supervisor.restartChild = () => { pending = restart(); return pending }
       process.emit('SIGUSR2')
-      assert.equal(supervisor._lastDeployTimestamp, 0, 'signal does not start the deploy crash window')
+      assert.equal(supervisor._deployAttempt, null, 'signal does not start the deploy deploy attempt')
       child.simulateExit(1, null)
       finish({ ok: false, code: 'sqlite-unavailable', exe: '/node' })
       await pending
-      assert.equal(supervisor._lastDeployTimestamp, 0)
-      assert.equal(supervisor._deployFailureCount, 0)
+      assert.equal(supervisor._deployAttempt, null)
+      assert.equal(supervisor._deployAttempt?.failures ?? 0, 0)
       assert.equal(supervisor._rollbackCalls.length, 0)
       assert.equal(child.send.mock.calls.length, 0)
     })
@@ -1101,7 +1101,7 @@ describe('Supervisor', () => {
         let finish
         supervisor._preflight = () => new Promise(resolve => { finish = resolve })
         const pending = supervisor.restartChild()
-        assert.equal(supervisor._lastDeployTimestamp, 0)
+        assert.equal(supervisor._deployAttempt, null)
         if (race === 'shutdown') supervisor._shuttingDown = true
         else child.simulateExit(1, null)
         const restart = supervisor._restartTimer
@@ -1109,7 +1109,7 @@ describe('Supervisor', () => {
         if (race === 'crash') assert.ok(restart, 'normal crash restart scheduled')
         finish({ ok: true })
         await pending
-        assert.equal(supervisor._deployFailureCount, 0)
+        assert.equal(supervisor._deployAttempt?.failures ?? 0, 0)
         assert.equal(supervisor._rollbackCalls.length, 0)
         assert.equal(supervisor._draining, false)
         assert.equal(child.send.mock.calls.length, 0)
@@ -1381,83 +1381,183 @@ describe('Supervisor', () => {
     })
   })
 
-  describe('deploy crash detection', () => {
-    it('crash within deploy window increments failure counter', () => {
-      const { supervisor } = setup()
-      supervisor._lastDeployTimestamp = Date.now()
-
+  describe('deploy attempt validation', () => {
+    async function deploy(supervisor) {
+      if (!supervisor._child) supervisor.startChild()
+      supervisor.lastChild.simulateReady()
+      await supervisor.restartChild()
+      supervisor.lastChild.simulateDrainComplete()
+      supervisor.lastChild.simulateExit(0, 'SIGTERM')
       supervisor.startChild()
-      supervisor.lastChild.simulateExit(1, null)
+      return supervisor.lastChild
+    }
 
-      assert.equal(supervisor._deployFailureCount, 1)
-    })
-
-    it('3 crashes within window triggers rollback', () => {
-      const { supervisor } = setup({ maxRestarts: 10 })
-      supervisor._rollbackResult = false // rollback fails, exits
-      supervisor._lastDeployTimestamp = Date.now()
-
+    it('three healthy drain-restarts never roll back (#10414)', async () => {
+      const { supervisor } = setup()
       for (let i = 0; i < 3; i++) {
-        supervisor.startChild()
-        supervisor.lastChild.simulateExit(1, null)
+        const child = await deploy(supervisor)
+        child.simulateReady()
+        assert.equal(supervisor._deployAttempt.failures, 0)
       }
-
-      assert.equal(supervisor._deployFailureCount, 3, 'counter should naturally reach 3')
-      assert.equal(supervisor._rollbackCalls.length, 1, 'rollback should be called once on 3rd failure')
+      assert.equal(supervisor._rollbackCalls.length, 0)
     })
 
-    it('successful rollback resets state', () => {
+    it('forced retirement after drain timeout never counts', async (t) => {
+      t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1000 })
+      const { supervisor } = setup()
+      supervisor.startChild()
+      supervisor.lastChild.simulateReady()
+      await supervisor.restartChild()
+      t.mock.timers.tick(30000)
+      assert.equal(supervisor.lastChild.kill.mock.calls.length, 1)
+      supervisor.lastChild.simulateExit(null, 'SIGTERM')
+      assert.equal(supervisor._deployAttempt.failures, 0)
+    })
+
+    for (const wait of [0, 80000]) {
+      it(`three replacement crashes roll back after ${wait}ms waiting for ready`, async (t) => {
+        t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1000 })
+        const { supervisor } = setup({ maxRestarts: 10 })
+        await deploy(supervisor)
+        for (let i = 0; i < 3; i++) {
+          if (i) supervisor.startChild()
+          t.mock.timers.tick(wait)
+          supervisor.lastChild.simulateReady()
+          supervisor.lastChild.simulateExit(1)
+        }
+        assert.equal(supervisor._deployAttempt.failures, 3)
+        assert.equal(supervisor._rollbackCalls.length, 1)
+        assert.equal(supervisor._exitCalled, 1)
+      })
+    }
+
+    it('successful rollback clears validation and restarts', async () => {
       const { supervisor } = setup({ maxRestarts: 10 })
       supervisor._rollbackResult = true
-      supervisor._lastDeployTimestamp = Date.now()
-      supervisor._deployFailureCount = 2 // next crash will be #3 → trigger rollback
-
-      supervisor.startChild()
-      supervisor.lastChild.simulateExit(1, null)
-
+      await deploy(supervisor)
+      for (let i = 0; i < 3; i++) {
+        if (i) supervisor.startChild()
+        supervisor.lastChild.simulateExit(1)
+      }
       assert.equal(supervisor._rollbackCalls.length, 1)
-      assert.equal(supervisor._deployFailureCount, 0, 'deploy failure count should reset')
-      assert.equal(supervisor._lastDeployTimestamp, 0, 'deploy timestamp should reset')
-      assert.equal(supervisor._restartCount, 0, 'restart count should reset')
+      assert.equal(supervisor._deployAttempt, null)
+      assert.equal(supervisor._restartCount, 0)
+      assert.equal(supervisor._restartDelayMs, 2000)
     })
 
-    it('failed rollback exits to prevent crash loop', () => {
-      const { supervisor } = setup({ maxRestarts: 10 })
-      supervisor._rollbackResult = false
-      supervisor._lastDeployTimestamp = Date.now()
-      supervisor._deployFailureCount = 2
-
-      supervisor.startChild()
-      supervisor.lastChild.simulateExit(1, null)
-
-      assert.equal(supervisor._rollbackCalls.length, 1)
-      assert.equal(supervisor._exitCalled, 1, 'should exit with code 1')
-    })
-
-    it('crash outside deploy window does NOT count as deploy failure', () => {
+    it('a second accepted deploy starts a fresh failure count', async () => {
       const { supervisor } = setup()
-      // Set timestamp to >60s ago (outside DEPLOY_CRASH_WINDOW)
-      supervisor._lastDeployTimestamp = Date.now() - 120_000
-
-      supervisor.startChild()
-      supervisor.lastChild.simulateExit(1, null)
-
-      assert.equal(supervisor._deployFailureCount, 0, 'deploy failure count should stay 0')
+      await deploy(supervisor)
+      supervisor.lastChild.simulateExit(1)
+      const prior = supervisor._deployAttempt
+      assert.equal(prior.failures, 1)
+      await deploy(supervisor)
+      assert.notEqual(supervisor._deployAttempt.id, prior.id)
+      assert.equal(supervisor._deployAttempt.failures, 0)
+      supervisor.lastChild.simulateExit(1)
+      assert.equal(supervisor._deployAttempt.failures, 1)
     })
 
-    it('deploy failure count resets after child survives past crash window', () => {
+    it('refused preflight preserves the earlier attempt and its stable timer', async (t) => {
       const { supervisor } = setup()
-      supervisor._lastDeployTimestamp = Date.now()
-      supervisor._deployFailureCount = 1
-
-      supervisor.startChild()
-      const child = supervisor.lastChild
-
-      // Simulate child becoming ready (starts the deploy reset timer)
+      const child = await deploy(supervisor)
       child.simulateReady()
+      const prior = supervisor._deployAttempt
+      const timer = prior.stableTimer
+      t.after(() => clearTimeout(timer))
+      supervisor._preflight = async () => ({ ok: false, code: 'sqlite-unavailable', exe: '/node' })
+      await supervisor.restartChild()
+      assert.ok(supervisor._deployAttempt === prior, 'the prior attempt must be preserved')
+      assert.equal(prior.stableTimer, timer)
+      child.simulateExit(1)
+      assert.equal(prior.failures, 1)
+    })
 
-      // Deploy failure count should still be 1 until timer fires
-      assert.equal(supervisor._deployFailureCount, 1)
+    it('cancels the stability timer on exit and on the next accepted deploy', async (t) => {
+      const { supervisor } = setup()
+      const child = await deploy(supervisor)
+      child.simulateReady()
+      const crashedTimer = supervisor._deployAttempt.stableTimer
+      t.after(() => clearTimeout(crashedTimer))
+      child.simulateExit(1)
+      assert.equal(crashedTimer._destroyed, true)
+      supervisor.startChild()
+      supervisor.lastChild.simulateReady()
+      const retiredTimer = supervisor._deployAttempt.stableTimer
+      t.after(() => clearTimeout(retiredTimer))
+      await supervisor.restartChild()
+      assert.equal(retiredTimer._destroyed, true)
+      supervisor.lastChild.simulateExit(0, 'SIGTERM')
+    })
+
+    it('stability runs for 60s after ready, even with zero failures', async (t) => {
+      t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1000 })
+      const { supervisor } = setup()
+      const child = await deploy(supervisor)
+      t.mock.timers.tick(80000)
+      assert.ok(supervisor._deployAttempt)
+      child.simulateReady()
+      t.mock.timers.tick(59999)
+      assert.ok(supervisor._deployAttempt)
+      t.mock.timers.tick(1)
+      assert.equal(supervisor._deployAttempt, null)
+      child.simulateExit(1)
+      assert.equal(supervisor._rollbackCalls.length, 0)
+    })
+
+    it('an exited child cannot clear a newer attempt through its stable timer', async (t) => {
+      t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1000 })
+      const { supervisor } = setup()
+      const old = await deploy(supervisor)
+      old.simulateReady()
+      t.mock.timers.tick(30000)
+      const child = await deploy(supervisor)
+      child.simulateReady()
+      const current = supervisor._deployAttempt
+      t.mock.timers.tick(30000)
+      assert.equal(supervisor._deployAttempt, current)
+      t.mock.timers.tick(30000)
+      assert.equal(supervisor._deployAttempt, null)
+    })
+
+    it('an already queued old stability callback cannot clear another child or attempt', async (t) => {
+      t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1000 })
+      const callbacks = []
+      const setTimer = globalThis.setTimeout
+      t.mock.method(globalThis, 'setTimeout', (callback, delay, ...args) => {
+        if (delay === 60000) callbacks.push(callback)
+        return setTimer(callback, delay, ...args)
+      })
+      const { supervisor } = setup()
+      const old = await deploy(supervisor)
+      old.simulateReady()
+      old.simulateExit(1)
+      supervisor.startChild()
+      supervisor.lastChild.simulateReady()
+      const prior = supervisor._deployAttempt
+      callbacks[0]()
+      assert.ok(supervisor._deployAttempt === prior, 'exited child must not validate its successor')
+      await deploy(supervisor)
+      supervisor.lastChild.simulateReady()
+      const current = supervisor._deployAttempt
+      callbacks[1]()
+      assert.ok(supervisor._deployAttempt === current, 'retired attempt must not validate a new deploy')
+    })
+
+    it('a late drain_complete from a retired child cannot stop its replacement', async () => {
+      const { supervisor } = setup()
+      supervisor.startChild()
+      const old = supervisor.lastChild
+      await deploy(supervisor)
+      const child = supervisor.lastChild
+      child.simulateReady()
+      await supervisor.restartChild()
+      assert.equal(supervisor._draining, true)
+      old.simulateDrainComplete()
+      assert.equal(supervisor._draining, true)
+      assert.equal(child.kill.mock.calls.length, 0)
+      child.simulateDrainComplete()
+      child.simulateExit(0, 'SIGTERM')
     })
   })
 

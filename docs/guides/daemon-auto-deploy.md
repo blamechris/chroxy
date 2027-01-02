@@ -4,6 +4,30 @@
 
 This guide is documentation only. The repository does not install the launchd agent for you; you opt in by creating the plist below.
 
+## Supervised `chroxy deploy`
+
+`chroxy deploy` uses the supervisor's SIGUSR2 drain-and-restart path, separately
+from the auto-deploy script below. Each accepted runtime preflight starts a fresh
+validation attempt. Only crashes of children started for that attempt count
+toward its three-failure rollback threshold. Retiring a child deliberately does
+not count. Validation ends once a replacement stays up for 60 seconds after
+reporting ready; time spent waiting to become ready does not consume that period.
+A refused preflight preserves the earlier attempt.
+
+The supervisor refuses rollback when Git cannot establish compatibility, or when
+the target's tracked `packages/server/state-lock-protocol` value differs from one
+seen at supervisor startup, a child fork, or any accepted deploy. A commit without that file
+imposes no protocol requirement. Once the deployed tree includes the file,
+`chroxy deploy` requires `supervisorRollbackFloor: 1` and the supervisor's PID in
+`connection.json` before tagging or signalling. An older supervisor needs a full
+stop and start first.
+
+Before readiness, unsignalled child exits 75 (folder already in use), 78 (locking
+unsupported), and 74 (lock-file error) stop the tunnel and supervisor without
+retrying or rolling back. These codes after readiness, signalled exits, and code
+70 (lock lost) follow the ordinary crash path. An installed service can be stopped
+through `chroxy service stop` even before it publishes discovery files. Refs #10318.
+
 ## What it does, and does not do
 
 The script does not keep a journal of what it did. Every tick it compares what **is** with what **should be** and does whatever closes the gap, so an interrupted run needs no recovery code: the next tick sees the gap and closes it.
