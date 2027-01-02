@@ -1,7 +1,7 @@
 /**
  * chroxy deploy — Validate and restart the running server
  */
-import { existsSync, mkdirSync, writeFileSync, readFileSync, unlinkSync } from 'fs'
+import { existsSync, mkdirSync, writeFileSync, readFileSync, statSync, unlinkSync } from 'fs'
 import { join } from 'path'
 import { get } from 'node:http'
 import { configDir } from './shared.js'
@@ -67,6 +67,15 @@ async function runningServer(supervisorPid) {
   }
 }
 
+function discoveryStamp() {
+  try {
+    const { ino, mtimeMs, size } = statSync(join(configDir(), 'connection.json'))
+    return `${ino}:${mtimeMs}:${size}`
+  } catch {
+    return null
+  }
+}
+
 function knownGoodTags() {
   return execFileWithGitConfigSync('git', ['tag', '--list', 'known-good-*', '--sort=-creatordate'], {
     encoding: 'utf-8', timeout: 5000, stdio: 'pipe',
@@ -126,10 +135,16 @@ async function recordRunningCommit(supervisorPid, knownGoodFile) {
   }
 
   try {
-    const tags = knownGoodTags().map(tag => ({ tag, commit: tagCommit(tag) }))
+    // One tag for each of the last five versions, the recorded one always among them.
+    const tags = knownGoodTags().map(tag => ({ tag, commit: tagCommit(tag) })).filter(({ commit }) => commit)
     const current = tags.filter(({ commit }) => commit === recorded)
     const others = tags.filter(({ commit }) => commit !== recorded)
-    for (const { tag } of [...current, ...others].slice(5)) {
+    const kept = new Set()
+    for (const { tag, commit } of [...current, ...others]) {
+      if (!kept.has(commit) && kept.size < 5) {
+        kept.add(commit)
+        continue
+      }
       execFileWithGitConfigSync('git', ['tag', '-d', tag], { stdio: 'pipe', timeout: 5000 })
     }
   } catch {
@@ -312,7 +327,15 @@ export function registerDeployCommand(program) {
         }
 
         // Record only a running version, after restart prerequisites pass.
+        const before = discoveryStamp()
         await recordRunningCommit(supervisorPid, KNOWN_GOOD_FILE)
+        // The supervisor rewrites or removes this record when its server restarts. A restart
+        // signal sent then could be ignored, or miss a replacement that already started.
+        if (before && discoveryStamp() !== before) {
+          console.error('[deploy] Chroxy restarted while this deploy was getting ready. Wait until it is running, then deploy again.')
+          process.exitCode = 1
+          return
+        }
 
         console.log(`[deploy] Signaling supervisor (pid ${supervisorPid}) to restart...`)
         process.kill(supervisorPid, 'SIGUSR2')

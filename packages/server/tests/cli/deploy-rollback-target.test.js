@@ -257,20 +257,37 @@ for (const refusal of ['dead supervisor', 'Windows', 'dry run']) {
   })
 }
 
-it('prunes to five while keeping a current-ref tag outside the newest five', async () => {
-  git(['tag', 'known-good-existing', a])
-  for (let i = 0; i < 7; i++) {
-    git(['tag', '-a', `known-good-old-${i}`, b, '-m', 'old record'], {
-      env: { ...process.env, GIT_COMMITTER_DATE: '2030-01-01T00:00:00Z' },
-    })
+it('keeps one tag for each of five versions, the recorded one among them', async () => {
+  for (const name of ['one', 'two', 'three']) git(['tag', `known-good-a-${name}`, a])
+  const later = { env: { ...process.env, GIT_COMMITTER_DATE: '2030-01-01T00:00:00Z' } }
+  const versions = []
+  for (let i = 0; i < 6; i++) {
+    const version = git(['commit-tree', `${b}^{tree}`, '-m', `version ${i}`], later)
+    versions.push(version)
+    for (const copy of ['x', 'y']) git(['tag', `known-good-v${i}-${copy}`, version])
   }
   await serve()
   await deploy()
-  assert.equal(tags().length, 5)
-  assert.ok(tags().includes('known-good-existing'), 'the tag on the recorded commit must survive')
-  assert.equal(readFileSync(refFile(), 'utf8'), a)
+  const commits = tags().map(tag => git(['rev-parse', `${tag}^{commit}`]))
+  assert.equal(commits.length, 5)
+  assert.equal(new Set(commits).size, 5, 'no version keeps two tags')
+  assert.ok(commits.includes(a), 'the recorded version keeps a tag')
   rollback(true)
 })
+
+for (const change of ['removed', 'rewritten']) {
+  it(`does not signal when the server restarts during the check (record ${change})`, async () => {
+    await serve((_req, res) => {
+      if (change === 'removed') rmSync(join(config, 'connection.json'))
+      else connection({ startedAt: 'after a restart' })
+      res.end(JSON.stringify({ commit: a, startedAt: ago(61) }))
+    })
+    await deploy()
+    assert.equal(process.exitCode, 1)
+    assert.ok(!signals.some(({ signal }) => signal === 'SIGUSR2'))
+    assert.ok(messages.some(message => message.includes('Chroxy restarted while this deploy was getting ready')))
+  })
+}
 
 it('keeps one tag for a commit that is deployed over repeatedly', async () => {
   await serve()
@@ -284,7 +301,7 @@ it('prunes past a tag that does not name a commit', async () => {
   for (let i = 0; i < 7; i++) git(['tag', `known-good-old-${i}`, b])
   await serve()
   await deploy()
-  assert.equal(tags().length, 5)
+  assert.equal(tags().length, 3, 'one for A, one for B, and the tag that names no commit')
   assert.equal(readFileSync(refFile(), 'utf8'), a)
 })
 
